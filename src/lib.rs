@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod console;
 mod error;
 pub mod events;
 mod integrations;
@@ -10,6 +11,7 @@ mod support;
 
 pub use error::Error;
 pub use models::{Connection, Driver, PendingRedirect, Settings, SsoUser, Status};
+pub use models::{HasSsoIdentities, Identity};
 pub use oidc::{ClientAuth, Oidc};
 pub use service_provider::{SsoServiceProvider, migrations};
 
@@ -35,4 +37,5 @@ pub const TABLES: [&str; 4] = [
 /// What most code needs: `use laravel_sso::prelude::*;`.
 pub mod prelude {
     pub use crate::{Connection, Error, Oidc, SsoServiceProvider, SsoUser};
+    pub use crate::{HasSsoIdentities, Identity};
 }

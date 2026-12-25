@@ -72,14 +72,14 @@ impl Settings {
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Oidc(oidc) => oidc.validate(),
         }
     }
 
     /// The settings as stored: the JSON of those that aren't secret, and the secrets.
-    fn split(&self) -> laravel::Result<(Value, Secrets)> {
+    pub(crate) fn split(&self) -> laravel::Result<(Value, Secrets)> {
         match self {
             Self::Oidc(oidc) => Ok((
                 serde_json::to_value(oidc)?,
@@ -181,7 +181,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn from_row(row: ConnectionRow) -> laravel::Result<Self> {
+    pub(crate) fn from_row(row: ConnectionRow) -> laravel::Result<Self> {
         let settings = Settings::join(row.id, row.driver, &row.config, row.secrets.as_deref())?;
         Ok(Self {
             id: row.id,
@@ -217,14 +217,7 @@ impl Connection {
         settings: impl Into<Settings>,
     ) -> laravel::Result<Self> {
         organization()?;
-        let name = name.into();
-        if name.trim().is_empty() || name.len() > 255 {
-            return Err(Error::InvalidSettings {
-                field: "name",
-                reason: "it must be 1 to 255 characters".to_owned(),
-            }
-            .into());
-        }
+        let name = super::lifecycle::valid_name(name.into())?;
         let settings = settings.into();
         settings.validate()?;
         let (config, secrets) = settings.split()?;

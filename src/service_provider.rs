@@ -25,8 +25,8 @@ pub fn migrations() -> laravel::db::Migrations {
     package_migrations()
 }
 
-/// Registers single sign-on: the `sso_*` migrations and a JSON body for the package's
-/// [`Error`]s.
+/// Registers single sign-on: the `sso_*` migrations, a JSON body for the package's [`Error`]s,
+/// and the commands `sso:prune`, scheduled hourly, and `sso:check`, daily.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -87,6 +87,7 @@ impl ServiceProvider for SsoServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(package_migrations());
+        crate::console::register(app);
         // The short message and the code for a client, the hint for the developer alone...
         app.errors().render(|error: &Error, request, status| {
             if !request.expects_json() {
