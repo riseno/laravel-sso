@@ -720,3 +720,88 @@ fn merge(value: &mut Value, changes: Value) {
         change => *value = change,
     }
 }
+
+/// [`application`], with the callback at `/sso/{connection}/signed-in`, which keeps who signed in
+/// for [`Cluster::sso_user`], so a test can link them.
+pub fn identity_application(url: &str) -> ApplicationBuilder {
+    application(
+        url,
+        SsoServiceProvider::new().callback_path("/sso/{connection}/signed-in"),
+    )
+    .with_routing(|routing, _| {
+        routing.web(signed_in_routes);
+    })
+}
+
+fn signed_in_routes(route: &mut Router) {
+    #[cfg(feature = "organization")]
+    route
+        .middleware(laravel_organization::IdentifyOrganization::guests())
+        .group(signed_in_route);
+    #[cfg(not(feature = "organization"))]
+    signed_in_route(route);
+}
+
+fn signed_in_route(route: &mut Router) {
+    route.get("/sso/{connection}/signed-in", signed_in);
+}
+
+/// Who signed in at [`identity_application`]'s callback, until a test takes them.
+static SIGNED_IN: Mutex<Vec<SsoUser>> = Mutex::new(Vec::new());
+
+async fn signed_in(Params(id): Params<Uuid>, request: Request) -> laravel::Result<&'static str> {
+    let user = Connection::find_active(id).await?.user(&request).await?;
+    SIGNED_IN.lock().unwrap().push(user);
+    Ok("signed in")
+}
+
+/// One instance with [`identity_application`]'s callback, on a new, migrated database.
+pub async fn identity_cluster() -> Cluster {
+    cluster_with(1, |url, _| identity_application(url)).await
+}
+
+impl Cluster {
+    /// Who `idp` signs in at `connection`: a whole sign-in, through [`identity_application`]'s
+    /// callback.
+    pub async fn sso_user(&self, connection: &Connection, idp: &Idp) -> SsoUser {
+        self.sign_in(connection, idp).await.assert_ok();
+        let mut users = SIGNED_IN.lock().unwrap();
+        let at = users
+            .iter()
+            .position(|user| user.connection_id == connection.id)
+            .expect("a sign-in at the connection");
+        users.remove(at)
+    }
+}
+
+/// How many rows `table` has, in every organization.
+pub async fn rows(table: &str) -> i64 {
+    let sql = format!("select count(*) from {table} where organization_id is not null");
+    db::default_connection()
+        .unwrap()
+        .query(db::AssertSqlSafe(sql))
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A SAML assertion that a sign-in at `connection` used, kept until `expires_at`, as the ACS
+/// writes it.
+pub async fn replay(connection: &Connection, expires_at: &str) {
+    let (id, organization, connection) = (
+        laravel::str::random(64),
+        connection.organization_id,
+        connection.id,
+    );
+    let (expires_at, now) = (
+        expires_at.parse::<Timestamp>().unwrap(),
+        Timestamp::from(laravel::now()),
+    );
+    db::query!(
+        "insert into sso_replays (id, organization_id, connection_id, expires_at, created_at) values ({id}, {organization}, {connection}, {expires_at}, {now})"
+    )
+    .statement()
+    .await
+    .unwrap();
+}

@@ -54,3 +54,19 @@ pub struct LoginFailed {
     /// Why, as [`Error::code`](crate::Error::code) names it, such as `sso.invalid_token`.
     pub code: String,
 }
+
+/// A connection's settings or name changed.
+#[derive(Clone, Debug, Event, Queueable)]
+#[event(at_dispatch)]
+pub struct ConnectionUpdated {
+    pub organization_id: i64,
+    pub connection_id: Uuid,
+}
+
+/// A connection was deleted, with its sign-ins under way and its links to users.
+#[derive(Clone, Debug, Event, Queueable)]
+#[event(at_dispatch)]
+pub struct ConnectionDeleted {
+    pub organization_id: i64,
+    pub connection_id: Uuid,
+}

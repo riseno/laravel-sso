@@ -2,7 +2,7 @@
 
 Single sign-on for [Laravel Rust](https://github.com/laravel/rust-framework), set up by each tenant at runtime: an organization's admin adds their identity provider, the package checks it, and their people sign in through it. OpenID Connect with discovery, ID tokens verified against the issuer's signing keys, a nonce, PKCE and a state bound to the browser, for Okta, Entra ID, Google Workspace, Keycloak, ZITADEL, Auth0 or any other provider. With the `organization` feature, each laravel-organization organization has connections of its own.
 
-> **0.1 in progress.** OpenID Connect works today; the SAML 2.0 service provider, linked identities and the `sso:prune` and `sso:check` commands come next. Nothing is on crates.io yet.
+> **0.1 in progress.** OpenID Connect, linked identities and the `sso:prune` and `sso:check` commands work today; the SAML 2.0 service provider comes next. Nothing is on crates.io yet.
 
 ## At a glance
 
@@ -42,8 +42,10 @@ async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result
 - [Install](#install)
 - [Add a connection](#add-a-connection)
 - [Sign people in](#sign-people-in)
+- [Link people](#link-people)
 - [What's checked](#whats-checked)
 - [Events](#events)
+- [Commands](#commands)
 - [When a call is refused](#when-a-call-is-refused)
 - [Organizations](#organizations)
 - [Identity providers in development](#identity-providers-in-development)
@@ -93,9 +95,57 @@ connection.activate().await?;                       // a draft until then
 
 The client secret is encrypted with the application's key, and never serialized. The issuer must be the one the provider's discovery document names, exactly.
 
+The admin's edit form saves with `update`. A form doesn't show the stored secret, so an empty one keeps it. The connection keeps its status but is untested again, `tested_at` `None` until `check` passes, and a sign-in under way at an issuer it no longer names fails at its callback:
+
+```rust,no_run
+# use laravel_sso::prelude::*;
+# async fn example(mut connection: Connection) -> laravel::Result<()> {
+connection.update(Oidc::new("https://acme.okta.com/oauth2/default", "0oa1b2c3d4", "")).await?;
+connection.check().await?;
+connection.rename("Okta (EU)").await?;
+let buttons = Connection::active().await?;          // the sign-in page's; Connection::all() for the admin's
+connection.delete().await?;                         // with its sign-ins under way and its links to people
+# Ok(()) }
+```
+
+Links to people stay through an update, as an identity provider's subjects do when it moves to a new address. For another identity provider, whose subjects could name other people, delete the connection and make a new one.
+
 ## Sign people in
 
 `redirect` sends the browser to the identity provider, and `user` takes it back, refusing anything it can't verify. Extra sign-in parameters go on the redirect, such as `connection.redirect(&request).with([("prompt", "login")])`. `SsoUser` has the subject `id`, `name`, `email`, `verified_email()`, `groups`, the provider's `token`, every claim in `raw`, and the page the guest was on, if it's on this site, for `redirect_intended`. An Inertia visit gets a `409` with `X-Inertia-Location`, so the browser leaves the single-page app.
+
+## Link people
+
+`user.id` is who signed in at that connection, which stays the same when their email changes. Link it to your own model, of any kind and with any key, and find the model again at the next sign-in:
+
+```rust,no_run
+# use laravel::model::model;
+# use laravel_sso::prelude::*;
+#[model]
+pub struct Member {
+    pub id: i64,
+    pub email: String,
+}
+
+impl HasSsoIdentities for Member {}
+
+# async fn find_or_create(user: &SsoUser) -> laravel::Result<Member> { todo!() }
+# async fn example(user: SsoUser) -> laravel::Result<()> {
+let member = match Identity::linked(&user, Member::query()).await? {
+    Some(member) => member,                         // the link has this sign-in's time, email and claims
+    None => {
+        let member = find_or_create(&user).await?;  // just in time, by your own rules
+        Identity::link(&user, &member).await?;      // Error::IdentityTaken if they're someone else's
+        member
+    }
+};
+// Sign the member in your way, such as laravel-organization's `auth.login(&member)`
+# Ok(()) }
+```
+
+- `linked` reads the model with the query it's given: `Member::scoped()` for a laravel-organization `#[belongs_to_organization]` model, `User::query()` for one that isn't. A link to a model out of the query's reach, such as a suspended member's, finds no one, and linking that person to another model is `IdentityTaken`.
+- Find a member by email only by `verified_email()`, and only in the organization's own domains: another organization's admin could send any address.
+- `member.sso_identities()` lists a model's links, with the email and claims of each one's last sign-in, for an account page, and `identity.unlink()` removes one.
 
 ## What's checked
 
@@ -109,7 +159,19 @@ The client secret is encrypted with the application's key, and never serialized.
 
 ## Events
 
-`ConnectionCreated`, `ConnectionActivated`, `ConnectionDisabled`, `LoginSucceeded` and `LoginFailed`, in `laravel_sso::events`. Each carries IDs and codes only, never a token or a claim, and may be queued.
+`ConnectionCreated`, `ConnectionActivated`, `ConnectionDisabled`, `ConnectionUpdated`, `ConnectionDeleted`, `LoginSucceeded` and `LoginFailed`, in `laravel_sso::events`. Each carries IDs and codes only, never a token or a claim, and may be queued.
+
+## Commands
+
+The provider schedules two commands, so run the scheduler: `schedule:run` every minute from cron.
+
+```sh
+cargo run -- sso:prune                              # hourly: sign-ins never finished, assertions past their time
+cargo run -- sso:check [--connection <id>]          # daily: every active connection's check
+```
+
+- `sso:check` runs `Connection::check` on each active connection, or on the one `--connection` names whatever its status. It logs each failure with `tracing::warn!` and fails when any did, so the scheduler's `ScheduledTaskFailed` can alert you.
+- With the `organization` feature, both run in each organization, in its own database when it has one, or in the one `--organization <slug>` names.
 
 ## When a call is refused
 
@@ -148,8 +210,6 @@ With the `organization` feature, connections belong to the current laravel-organ
 ## Not supported yet
 
 - SAML 2.0 (next, on laravel-rust-saml2-core).
-- Linking a provider's user to your own (`sso_identities`), and updating or deleting a connection.
-- `sso:prune` and `sso:check`.
 - Front-channel and back-channel logout, and SCIM provisioning.
 
 ## Testing the crate

@@ -1,8 +1,11 @@
 pub(crate) mod connection;
+pub(crate) mod identity;
+mod lifecycle;
 pub(crate) mod login;
 pub(crate) mod user;
 
 pub use connection::{Connection, Driver, PendingRedirect, Settings, Status};
+pub use identity::{HasSsoIdentities, Identity};
 pub use user::SsoUser;
 
 /// Each model's query in the current organization, which laravel-organization's guard asks of
@@ -18,3 +21,4 @@ macro_rules! in_organization {
 }
 
 in_organization!(connection::ConnectionRow, login::LoginRow);
+in_organization!(identity::IdentityRow);
