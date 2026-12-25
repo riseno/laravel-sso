@@ -16,7 +16,7 @@ use crate::events::{
     ConnectionActivated, ConnectionCreated, ConnectionDisabled, LoginFailed, LoginSucceeded,
 };
 use crate::integrations::organization::organization;
-use crate::{Error, Oidc, SsoUser, oidc};
+use crate::{Error, Oidc, Saml, SsoUser, oidc, saml};
 
 /// The protocol a connection signs people in with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Enum)]
@@ -55,11 +55,18 @@ pub enum Status {
 #[non_exhaustive]
 pub enum Settings {
     Oidc(Oidc),
+    Saml(Saml),
 }
 
 impl From<Oidc> for Settings {
     fn from(oidc: Oidc) -> Self {
         Self::Oidc(oidc)
+    }
+}
+
+impl From<Saml> for Settings {
+    fn from(saml: Saml) -> Self {
+        Self::Saml(saml)
     }
 }
 
@@ -69,12 +76,14 @@ impl Settings {
     pub fn driver(&self) -> Driver {
         match self {
             Self::Oidc(_) => Driver::Oidc,
+            Self::Saml(_) => Driver::Saml,
         }
     }
 
     fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Oidc(oidc) => oidc.validate(),
+            Self::Saml(saml) => saml.validate(),
         }
     }
 
@@ -85,17 +94,23 @@ impl Settings {
                 serde_json::to_value(oidc)?,
                 Secrets {
                     client_secret: Some(oidc.client_secret.clone()),
+                    ..Secrets::default()
                 },
             )),
+            Self::Saml(saml) => {
+                let saml = saml.with_signing_key()?;
+                Ok((
+                    serde_json::to_value(&saml)?,
+                    Secrets {
+                        sp_private_key: saml.sp_private_key,
+                        ..Secrets::default()
+                    },
+                ))
+            }
         }
     }
 
-    fn join(
-        id: Uuid,
-        driver: Driver,
-        config: &Value,
-        secrets: Option<&Secrets>,
-    ) -> laravel::Result<Self> {
+    fn join(driver: Driver, config: &Value, secrets: Option<&Secrets>) -> laravel::Result<Self> {
         match driver {
             Driver::Oidc => {
                 let mut oidc: Oidc = serde_json::from_value(config.clone())?;
@@ -104,12 +119,11 @@ impl Settings {
                     .unwrap_or_default();
                 Ok(Self::Oidc(oidc))
             }
-            // Read once pass 1's SAML step adds its settings...
-            Driver::Saml => Err(Error::WrongDriver {
-                connection: id,
-                driver,
+            Driver::Saml => {
+                let mut saml: Saml = serde_json::from_value(config.clone())?;
+                saml.sp_private_key = secrets.and_then(|secrets| secrets.sp_private_key.clone());
+                Ok(Self::Saml(saml))
             }
-            .into()),
         }
     }
 }
@@ -119,6 +133,9 @@ impl Settings {
 pub(crate) struct Secrets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
+    /// The PEM of the key a SAML connection signs its requests with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sp_private_key: Option<String>,
 }
 
 impl fmt::Debug for Secrets {
@@ -182,7 +199,7 @@ pub struct Connection {
 
 impl Connection {
     fn from_row(row: ConnectionRow) -> laravel::Result<Self> {
-        let settings = Settings::join(row.id, row.driver, &row.config, row.secrets.as_deref())?;
+        let settings = Settings::join(row.driver, &row.config, row.secrets.as_deref())?;
         Ok(Self {
             id: row.id,
             organization_id: row.organization_id,
@@ -366,6 +383,7 @@ impl Connection {
     pub async fn check(&mut self) -> laravel::Result<()> {
         let checked = match &self.settings {
             Settings::Oidc(settings) => oidc::check(settings).await?,
+            Settings::Saml(settings) => saml::check(self.id, settings),
         };
         if let Err(reason) = checked {
             return Err(Error::CheckFailed {
@@ -424,6 +442,7 @@ impl Connection {
     pub async fn user(&self, request: &Request) -> laravel::Result<SsoUser> {
         let signed_in = match &self.settings {
             Settings::Oidc(settings) => oidc::user(self, settings, request).await,
+            Settings::Saml(settings) => saml::user(self, settings, request).await,
         };
         match signed_in {
             Ok(user) => {
@@ -498,6 +517,7 @@ impl<'a> IntoFuture for PendingRedirect<'a> {
         Box::pin(async move {
             match &self.connection.settings {
                 Settings::Oidc(settings) => oidc::redirect(&self, settings).await,
+                Settings::Saml(settings) => saml::redirect(&self, settings).await,
             }
         })
     }
