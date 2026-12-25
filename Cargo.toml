@@ -46,3 +46,5 @@ x509-cert = { version = "0.3", default-features = false }
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# What a refusal logs, read back by a test; the framework's logging builds it already.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

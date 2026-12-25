@@ -5,11 +5,18 @@ mod common;
 
 use common::*;
 use std::collections::HashSet;
+use std::sync::Mutex;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use laravel::event;
+use laravel::http::client;
+use laravel::prelude::*;
+use laravel::str::Uuid;
 use laravel_sso::events::{ConnectionDeleted, ConnectionUpdated};
 use laravel_sso::prelude::*;
 use laravel_sso::{ClientAuth, Settings, Status};
+use serde_json::json;
 
 impl HasSsoIdentities for User {}
 
@@ -91,7 +98,7 @@ async fn a_changed_issuer_voids_the_sign_ins_under_way() {
 
     let redirect = cluster.redirect(&connection, None).await;
     let callback = idp.approve(&redirect);
-    let moved = Oidc::new("https://login.example.com", &idp.client_id, "");
+    let moved = Oidc::new("https://login.example.com", &idp.client_id, "secret");
     cluster
         .on(0, async || connection.update(moved).await)
         .await
@@ -253,4 +260,144 @@ async fn a_saml_update_keeps_the_signing_key_and_voids_sign_ins_at_the_old_entit
         "sso.invalid_state",
         "identity provider changed",
     );
+}
+
+/// The secret an edit form leaves empty is kept for the issuer it was given for alone: an admin who
+/// can't see it, pointing the connection at an identity provider of their own, would be sent it by
+/// the next sign-in's token request.
+#[tokio::test]
+async fn an_update_to_another_issuer_needs_the_secret_again() {
+    let cluster = cluster().await;
+    let idp = Idp::new();
+    let mut connection = cluster.connection(&idp).await;
+    let evil = "https://evil.example.com";
+    let http = cluster
+        .app()
+        .scope(async || {
+            client::fake()
+                .prevent_stray_requests()
+                .with(
+                    "https://evil.example.com/.well-known/openid-configuration",
+                    move |_: &client::Request| {
+                        json!({
+                            "issuer": evil,
+                            "authorization_endpoint": format!("{evil}/authorize"),
+                            "token_endpoint": format!("{evil}/token"),
+                            "jwks_uri": format!("{evil}/jwks"),
+                        })
+                    },
+                )
+                .with("https://evil.example.com/token", |_: &client::Request| {
+                    client::response()
+                        .status(400)
+                        .json(json!({ "error": "invalid_grant" }))
+                })
+        })
+        .await;
+
+    let moved = Oidc::new(evil, &idp.client_id, "");
+    let refused = error(cluster.on(0, async || connection.update(moved).await).await);
+    assert!(
+        matches!(
+            refused,
+            Error::InvalidSettings {
+                field: "client_secret",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(refused.to_string().contains("another issuer"), "{refused}");
+
+    // With a secret of its own, the new issuer is sent that one, and never the stored one.
+    let moved = Oidc::new(evil, &idp.client_id, "evil-secret");
+    cluster
+        .on(0, async || connection.update(moved).await)
+        .await
+        .unwrap();
+    let redirect = cluster.redirect(&connection, None).await;
+    let state = query(redirect.header("location").unwrap())["state"].clone();
+    cluster
+        .get(
+            0,
+            format!(
+                "/sso/{}/callback?code=stolen&state={}",
+                connection.id,
+                urlencode(&state)
+            ),
+        )
+        .with_cookies_from(&redirect)
+        .await
+        .assert_status(502);
+    let basic = |secret: &str| {
+        let pair = format!("{}:{}", idp.client_id, urlencode(secret));
+        format!("Basic {}", STANDARD.encode(pair))
+    };
+    http.assert_sent(|request| {
+        request.url() == format!("{evil}/token")
+            && request.header("authorization") == Some(basic("evil-secret").as_str())
+    });
+    http.assert_not_sent(|request| {
+        request.header("authorization") == Some(basic(&idp.client_secret).as_str())
+    });
+}
+
+/// The connection a route of the application's keeps, as one it read before.
+static HELD: Mutex<Option<Connection>> = Mutex::new(None);
+
+/// Sign-in routes that read the connection whatever its status, or keep it, as an application's
+/// own might.
+fn loose_routes(route: &mut Router) {
+    route.get("/sso/{connection}/loose-redirect", loose_redirect);
+    route.get("/sso/{connection}/loose-callback", loose_callback);
+    route.get("/sso/{connection}/held-callback", held_callback);
+}
+
+async fn loose_redirect(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    Connection::find_or_fail(id).await?.redirect(&request).await
+}
+
+async fn loose_callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result<String> {
+    Ok(Connection::find_or_fail(id).await?.user(&request).await?.id)
+}
+
+async fn held_callback(request: Request) -> laravel::Result<String> {
+    let held = HELD.lock().unwrap().clone().expect("a held connection");
+    Ok(held.user(&request).await?.id)
+}
+
+/// Disabling a connection is how an admin stops an identity provider they no longer trust, so no
+/// one signs in with it, nor starts to, however the application read it: only an active one signs
+/// people in, as its status says.
+#[tokio::test]
+async fn a_disabled_connection_signs_no_one_in_however_it_was_read() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url, SsoServiceProvider::new()).with_routing(|routing, _| {
+            routing.web(|route| guests(route, loose_routes));
+        })
+    })
+    .await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let mut connection = cluster.connection(&idp).await;
+    *HELD.lock().unwrap() = Some(connection.clone());
+    let started = cluster.redirect(&connection, None).await;
+    let held = cluster.redirect(&connection, None).await;
+
+    cluster
+        .on(0, async || connection.disable().await)
+        .await
+        .unwrap();
+    for (redirect, path) in [(&started, "/loose-callback"), (&held, "/held-callback")] {
+        let callback = idp.approve(redirect).replace("/callback", path);
+        let response = cluster.get(0, callback).with_cookies_from(redirect).await;
+        response.assert_not_found();
+        refused(&response, "sso.connection_not_found", "isn't active");
+    }
+    let redirect = cluster
+        .get(0, format!("/sso/{}/loose-redirect", connection.id))
+        .await;
+    redirect
+        .assert_not_found()
+        .assert_cookie_missing("laravel_sso");
 }

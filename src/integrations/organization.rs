@@ -21,7 +21,7 @@ pub(crate) fn organization() -> laravel::Result<i64> {
 }
 
 /// Whether `connection` is the current organization's: one read in another organization, or kept
-/// from before, starts and finishes no sign-in there, nor outside any.
+/// from before, isn't checked there, nor outside any.
 pub(crate) fn in_reach(connection: &Connection) -> laravel::Result<()> {
     if connection.organization_id != organization()? {
         return Err(Error::ConnectionNotFound {

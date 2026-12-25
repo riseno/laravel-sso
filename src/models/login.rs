@@ -14,9 +14,9 @@ use laravel::str::Uuid;
 use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
-use crate::integrations::organization::in_reach;
+use crate::models::connection::ConnectionRow;
 use crate::support::token;
-use crate::{Connection, Error};
+use crate::{Connection, Error, Status};
 
 /// The cookie that binds a sign-in to the browser that started it.
 pub(crate) const BROWSER_COOKIE: &str = "laravel_sso";
@@ -74,7 +74,7 @@ pub(crate) async fn begin(
     request: &Request,
     payload: Payload,
 ) -> laravel::Result<(String, Cookie)> {
-    in_reach(connection)?;
+    active(connection).await?;
     let browser = request
         .cookie(BROWSER_COOKIE)
         .filter(|value| value.len() == 43 && value.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -112,7 +112,7 @@ pub(crate) async fn claim(
     request: &Request,
     state: Option<&str>,
 ) -> laravel::Result<Login> {
-    in_reach(connection)?;
+    active(connection).await?;
     let refuse = |reason| Error::InvalidState {
         connection: connection.id,
         reason,
@@ -151,6 +151,23 @@ pub(crate) async fn claim(
         payload: (*row.payload).clone(),
         intended_url: row.intended_url,
     })
+}
+
+/// Whether the connection is the current organization's and, as stored now, active: one held from
+/// another organization, or disabled since the application read it, with `find_or_fail` or
+/// before, starts and finishes no sign-in.
+async fn active(connection: &Connection) -> laravel::Result<()> {
+    let active = ConnectionRow::in_organization()?
+        .filter(ConnectionRow::id.eq(connection.id) & ConnectionRow::status.eq(Status::Active))
+        .exists()
+        .await?;
+    if !active {
+        return Err(Error::ConnectionNotFound {
+            connection: connection.id,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// The page the guest was on before being sent to sign in, which the framework's `Authenticate`

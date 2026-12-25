@@ -228,3 +228,101 @@ async fn a_saml_sign_in_links_and_finds_its_user_as_openid_connect_does() {
         Some("2027-01-04T09:01:00Z".parse().unwrap())
     );
 }
+
+/// Another identity provider's subjects name other people: `dana` there isn't `dana` here. So a
+/// connection that names another issuer or entity ID, or reads its subject from elsewhere, drops
+/// its links to people, who link again as they sign in; a new client, certificate or attribute
+/// for their names keeps them.
+#[tokio::test]
+async fn links_go_when_a_connection_names_another_identity_provider() {
+    let cluster = identity_cluster().await;
+    let okta = SamlIdp::new();
+    let mut connection = cluster.saml_connection(okta.saml()).await;
+    let dana = cluster.app().scope(async || user("Dana").await).await;
+    let link = async |connection: &Connection, idp: &SamlIdp| {
+        let sso = cluster.saml_sso_user(connection, idp).await;
+        cluster
+            .on(0, async || Identity::link(&sso, &dana).await)
+            .await
+            .unwrap();
+    };
+    let links = async || {
+        cluster
+            .on(0, async || dana.sso_identities().await)
+            .await
+            .unwrap()
+            .len()
+    };
+    link(&connection, &okta).await;
+
+    // The same identity provider with another certificate beside its own, and the name elsewhere...
+    let rolled = okta
+        .saml()
+        .certificate(SamlIdp::new().certificate)
+        .name_attribute("cn");
+    cluster
+        .on(0, async || connection.update(rolled).await)
+        .await
+        .unwrap();
+    assert_eq!(links().await, 1);
+
+    // ...but another one's `admin@acme.test` is someone else.
+    let mut other = SamlIdp::new();
+    other.entity_id = "https://other.example.test/metadata".to_owned();
+    cluster
+        .on(0, async || connection.update(other.saml()).await)
+        .await
+        .unwrap();
+    assert_eq!(links().await, 0);
+    let stranger = cluster.saml_sso_user(&connection, &other).await;
+    let found = cluster
+        .on(0, async || Identity::linked(&stranger, User::query()).await)
+        .await
+        .unwrap();
+    assert!(found.is_none(), "{found:?}");
+
+    // A subject read from an attribute is another name for each person too.
+    link(&connection, &other).await;
+    let attributed = other.saml().subject_attribute("email");
+    cluster
+        .on(0, async || connection.update(attributed).await)
+        .await
+        .unwrap();
+    assert_eq!(links().await, 0);
+}
+
+/// An OpenID Connect connection keeps its links with another client at its issuer, whose subjects
+/// are the same people's, and drops them at another issuer.
+#[tokio::test]
+async fn openid_connect_links_go_with_the_issuer_alone() {
+    let cluster = identity_cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let mut connection = cluster.connection(&idp).await;
+    let sso = cluster.sso_user(&connection, &idp).await;
+    let dana = cluster.app().scope(async || user("Dana").await).await;
+    let links = async || {
+        cluster
+            .on(0, async || dana.sso_identities().await)
+            .await
+            .unwrap()
+            .len()
+    };
+    cluster
+        .on(0, async || Identity::link(&sso, &dana).await)
+        .await
+        .unwrap();
+
+    let reregistered = Oidc::new(&idp.issuer, "acme-app-2", "");
+    cluster
+        .on(0, async || connection.update(reregistered).await)
+        .await
+        .unwrap();
+    assert_eq!(links().await, 1);
+    let moved = Oidc::new("https://login.example.com", "acme-app-2", "secret");
+    cluster
+        .on(0, async || connection.update(moved).await)
+        .await
+        .unwrap();
+    assert_eq!(links().await, 0);
+}

@@ -61,7 +61,10 @@ async fn check(only: Option<Uuid>) -> laravel::Result<(usize, Vec<String>)> {
     let mut failed = Vec::new();
     for mut connection in connections {
         if let Err(error) = connection.check().await {
-            let reason = Error::from_laravel(&error).map_or_else(|| error.to_string(), Error::hint);
+            // On one line: the hint has what the identity provider answered...
+            let reason = Error::from_laravel(&error)
+                .map_or_else(|| error.to_string(), Error::hint)
+                .replace(char::is_control, " ");
             tracing::warn!(connection = %connection.id, organization = connection.organization_id, "single sign-on check failed: {reason}");
             failed.push(format!("{}: {reason}", connection.name));
         }

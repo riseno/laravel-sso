@@ -62,6 +62,9 @@ pub struct Saml {
     /// The attribute that lists the user's groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups_attribute: Option<String>,
+    /// Whether the identity provider's emails count as verified.
+    #[serde(default)]
+    pub trust_emails: bool,
 }
 
 impl Saml {
@@ -91,6 +94,7 @@ impl Saml {
             email_attribute: None,
             name_attribute: None,
             groups_attribute: None,
+            trust_emails: false,
         }
     }
 
@@ -144,6 +148,24 @@ impl Saml {
     #[must_use]
     pub fn groups_attribute(mut self, name: impl Into<String>) -> Self {
         self.groups_attribute = Some(name.into());
+        self
+    }
+
+    /// Counts the emails it sends as verified, for an identity provider where people can't set
+    /// their own address, as in a company directory whose IT assigns them. SAML can't say an
+    /// address was checked, and one that lets people sign up, as Keycloak or Auth0 can, asserts
+    /// whatever they typed, so without it [`SsoUser::verified_email`](crate::SsoUser::verified_email)
+    /// is `None` and the address is in `email` alone.
+    ///
+    /// ```
+    /// # fn example(certificate: &str) {
+    /// let adfs = laravel_sso::Saml::new("http://adfs.acme.com/adfs/services/trust", "https://adfs.acme.com/adfs/ls/", certificate)
+    ///     .trust_emails(true);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn trust_emails(mut self, trust: bool) -> Self {
+        self.trust_emails = trust;
         self
     }
 
@@ -230,6 +252,7 @@ impl fmt::Debug for Saml {
             .field("email_attribute", &self.email_attribute)
             .field("name_attribute", &self.name_attribute)
             .field("groups_attribute", &self.groups_attribute)
+            .field("trust_emails", &self.trust_emails)
             .finish_non_exhaustive()
     }
 }

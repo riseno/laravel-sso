@@ -339,6 +339,98 @@ async fn an_id_token_that_fails_verification_signs_no_one_in() {
     events.assert_not_dispatched::<LoginSucceeded>();
 }
 
+/// Two tenants' connections at one issuer, as at a multi-tenant identity provider, each with a
+/// client of its own: a token the issuer signed for one client signs no one in at the other's
+/// connection, though it's for that sign-in in every other way.
+#[tokio::test]
+async fn a_token_for_another_tenant_s_client_at_the_same_issuer_signs_no_one_in() {
+    let cluster = cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let acme = cluster.connection(&idp).await;
+    let globex = cluster
+        .connection_with(Oidc::new(&idp.issuer, "globex-app", &idp.client_secret))
+        .await;
+
+    // Globex's sign-in, answered with Acme's client's token for its nonce...
+    let redirect = cluster.redirect(&globex, None).await;
+    let nonce = query(redirect.header("location").unwrap())["nonce"].clone();
+    let token = cluster.app().scope(async || idp.id_token(&nonce)).await;
+    idp.token_answer(
+        200,
+        json!({ "access_token": "access-token", "token_type": "Bearer", "id_token": token }),
+    );
+    let response = cluster
+        .get(0, idp.approve(&redirect))
+        .with_cookies_from(&redirect)
+        .await;
+    response.assert_forbidden();
+    refused(&response, "sso.invalid_token", "not this client");
+
+    // ...which Acme's own sign-in takes.
+    idp.reset();
+    cluster.sign_in(&acme, &idp).await.assert_ok();
+}
+
+/// A refusal's hint has what the callback or the identity provider sent, so it's logged on one
+/// line, or anyone could start a sign-in and write log lines of their own.
+#[tokio::test]
+async fn a_refusal_is_logged_on_one_line_whatever_the_callback_says() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The process's subscriber, as a thread's own misses events at callsites other tests' threads
+    // met first, and no other test here sets one...
+    let logs = Logs::default();
+    let writer = logs.clone();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    )
+    .unwrap();
+    let cluster = cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let connection = cluster.connection(&idp).await;
+
+    let redirect = cluster.redirect(&connection, None).await;
+    let callback = idp.answer(&redirect, |_, state| {
+        format!(
+            "error=server_error&error_description={}&state={state}",
+            urlencode("down\n2027-01-04T09:00:00Z  INFO forged: dana signed in")
+        )
+    });
+    cluster
+        .get(0, callback)
+        .with_cookies_from(&redirect)
+        .await
+        .assert_status(502);
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("`server_error`: down 2027-01-04T09:00:00Z  INFO forged"),
+        "{logged}"
+    );
+    assert!(
+        !logged
+            .lines()
+            .any(|line| line.starts_with("2027-01-04T09:00:00Z")),
+        "{logged}"
+    );
+}
+
 #[tokio::test]
 async fn a_rotated_key_is_fetched_once_a_minute_at_most() {
     let cluster = cluster().await;
@@ -656,6 +748,10 @@ async fn an_issuer_must_be_https_on_the_public_internet() {
         ("https://[::1]:8443", "private network"),
         ("https://169.254.169.254", "private network"),
         ("https://10.0.0.7/realms/acme", "private network"),
+        // Loopback as one number, in hex, and NAT64's way to the metadata service...
+        ("https://2130706433", "private network"),
+        ("https://0x7f.0.0.1", "private network"),
+        ("https://[64:ff9b::a9fe:a9fe]", "private network"),
         (
             "https://admin:secret@idp.example.com",
             "user name or password",
@@ -680,6 +776,18 @@ async fn an_issuer_must_be_https_on_the_public_internet() {
     create("https://login.example.com/realms/acme")
         .await
         .unwrap();
+
+    // A name on the server's own network passes as it's saved, as names move, and fails as it's
+    // fetched, in words that don't say where it points...
+    let mut inside = create("https://localhost/realms/acme").await.unwrap();
+    let failed = error(cluster.on(0, async || inside.check().await).await);
+    assert_eq!(failed.code(), "sso.check_failed");
+    let shown = failed.to_string();
+    assert!(shown.contains("public internet"), "{shown}");
+    assert!(
+        !shown.contains("127.0.0.1") && !shown.contains("::1"),
+        "{shown}"
+    );
 }
 
 #[tokio::test]

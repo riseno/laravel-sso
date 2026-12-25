@@ -1,8 +1,9 @@
 //! Every request the package sends to an identity provider. The addresses come from each tenant's
 //! settings, so a tenant's admin could otherwise make the server fetch its own network (SSRF):
 //! requests go over https to public addresses only, checked again as each connection resolves its
-//! host, follow no redirects, wait 10 seconds at most, and read 1 MiB at most.
-//! `SsoServiceProvider::allow_local_idps` lifts the address and https rules, for an identity
+//! host, follow no redirects, wait 10 seconds at most, and read 1 MiB at most. They don't go through
+//! the environment's `HTTPS_PROXY`, which would resolve the host itself.
+//! `SsoServiceProvider::allow_local_idps` lifts the address, https and proxy rules, for an identity
 //! provider in development on `localhost` or in Docker.
 
 use std::net::{IpAddr, SocketAddr};
@@ -30,7 +31,7 @@ fn client(local: bool) -> Client {
             if local {
                 transport
             } else {
-                transport.dns_resolver(PublicOnly)
+                transport.no_proxy().dns_resolver(PublicOnly)
             }
         })
 }
@@ -123,21 +124,20 @@ fn describe(error: ClientError) -> String {
     format!("couldn't reach it: {error}")
 }
 
-/// Resolves a host as the system does, and refuses it when any of its addresses is private.
+/// Resolves a host as the system does, and refuses it when any of its addresses is private, in the
+/// words a host with no address gets, so a tenant's admin can't map the network by its names.
 struct PublicOnly;
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addresses: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if let Some(private) = addresses.iter().find(|address| !is_public(address.ip())) {
-                return Err(format!(
-                    "{host} resolves to {}, an address on a private network",
-                    private.ip()
-                )
-                .into());
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            if addresses.is_empty() || addresses.iter().any(|address| !is_public(address.ip())) {
+                return Err(format!("{host} isn't a name on the public internet").into());
             }
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
@@ -164,22 +164,36 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
                 || (a == 100 && (64..128).contains(&b))
                 // Benchmarking, 198.18.0.0/15.
                 || (a == 198 && (18..20).contains(&b))
-                // IETF protocol assignments, 192.0.0.0/24.
-                || ip.octets()[..3] == [192, 0, 0])
+                // IETF protocol assignments, 192.0.0.0/24, and 6to4's relays, 192.88.99.0/24.
+                || ip.octets()[..3] == [192, 0, 0]
+                || ip.octets()[..3] == [192, 88, 99])
         }
         IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
+            let segments = ip.segments();
+            // An IPv4 address inside, which a gateway or the host's stack may reach for it, is
+            // that address: mapped (::ffff:0:0/96), compatible (::/96, with :: and ::1), NAT64's
+            // (64:ff9b::/96) or 6to4's (2002::/16)...
+            let v4 = |high: u16, low: u16| {
+                is_public(IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(high) << 16) | u32::from(low),
+                )))
+            };
+            match segments {
+                [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                    return v4(high, low);
+                }
+                [0x2002, high, low, ..] => return v4(high, low),
+                _ => {}
             }
-            let first = ip.segments()[0];
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
+            let [first, second, third, ..] = segments;
+            !(ip.is_multicast()
                 // Unique local, fc00::/7, and link-local, fe80::/10.
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
-                // Documentation, 2001:db8::/32.
-                || (first == 0x2001 && ip.segments()[1] == 0x0db8))
+                // Teredo, 2001::/32, whose IPv4 address is hidden, and documentation, 2001:db8::/32.
+                || (first == 0x2001 && (second == 0 || second == 0x0db8))
+                // NAT64 for local use, 64:ff9b:1::/48.
+                || (first == 0x64 && second == 0xff9b && third == 1))
         }
     }
 }
@@ -208,20 +222,69 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "2001:db8::1",
+            // An IPv4 address inside IPv6, as NAT64, 6to4 and the old compatible form carry one...
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::a00:1",
+            "2002:a9fe:a9fe::1",
+            "::7f00:1",
+            // ...or Teredo, which hides it, and 6to4's relays.
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "192.88.99.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} counted as public");
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "100.128.0.1"] {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "100.128.0.1",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+        ] {
             assert!(is_public(ip.parse().unwrap()), "{ip} counted as private");
         }
     }
 
+    /// A host on the server's own network is refused in the words one with no address is, naming
+    /// no address, so a tenant's admin can't map the network through `check`'s message.
     #[tokio::test]
-    async fn a_host_that_resolves_to_loopback_is_refused() {
+    async fn a_host_that_resolves_to_loopback_is_refused_as_one_that_doesn_t_resolve() {
         use reqwest::dns::Resolve;
 
-        let name = "localhost".parse().unwrap();
-        let error = PublicOnly.resolve(name).await.err().expect("refused");
-        assert!(error.to_string().contains("private network"), "{error}");
+        let refused = async |host: &str| {
+            let name = host.parse().unwrap();
+            let error = PublicOnly.resolve(name).await.err().expect("refused");
+            error.to_string()
+        };
+        let private = refused("localhost").await;
+        assert!(private.contains("public internet"), "{private}");
+        assert!(
+            !private.contains("127.0.0.1") && !private.contains("::1"),
+            "{private}"
+        );
+        assert_eq!(
+            refused("nowhere.invalid").await,
+            private.replace("localhost", "nowhere.invalid")
+        );
+    }
+
+    /// An egress proxy in the environment would resolve the host itself, past the resolver above.
+    #[tokio::test]
+    async fn an_egress_proxy_carries_nothing_past_the_guard() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        // SAFETY: no other test in this binary reads the environment, or sends a request...
+        unsafe { std::env::set_var("HTTPS_PROXY", address) };
+
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        let sent = app
+            .scope(async || body(client(false).get("https://idp.nowhere.invalid/")).await)
+            .await;
+        assert!(proxy.accept().is_err(), "the request went to the proxy");
+        assert!(sent.unwrap_err().contains("public internet"));
     }
 }

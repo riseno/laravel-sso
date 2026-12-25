@@ -29,14 +29,14 @@ One identity provider for one organization, stored in `sso_connections`. Fields:
 | `check()` | Checks the identity provider can sign people in, and stamps `tested_at`. OpenID Connect: a fresh discovery document that names the issuer exactly, safe endpoints, and a published signing key. SAML: a certificate that hasn't expired, with a `tracing` warning when the last expires within 30 days. `Error::CheckFailed { reason }` |
 | `activate()` | `Draft` or `Disabled` to `Active`, stamping `activated_at`. `ConnectionActivated` |
 | `disable()` | To `Disabled`: sign-ins under way fail at the callback. `ConnectionDisabled` |
-| `update(settings)` | New settings, validated as `create`'s, maybe another driver. An empty OpenID Connect secret keeps the stored one, and a SAML connection keeps its request-signing key and certificate. It keeps the status and the links to people, sets `tested_at` to `None`, and reads the row back into `self`. A sign-in under way at an issuer or entity ID it no longer names fails at the callback. `ConnectionUpdated` |
+| `update(settings)` | New settings, validated as `create`'s, maybe another driver. An empty OpenID Connect secret keeps the stored one at the same issuer, and is `Error::InvalidSettings` at another; a SAML connection keeps its request-signing key and certificate. It keeps the status, sets `tested_at` to `None`, and reads the row back into `self`. It keeps the links to people while the subjects are the same identity provider's, and deletes them with another issuer or entity ID, another driver, or another SAML `subject_attribute`. A sign-in under way at an issuer or entity ID it no longer names fails at the callback. `ConnectionUpdated` |
 | `rename(name)` | A new name, 1 to 255 characters. `ConnectionUpdated` |
 | `delete(self)` | Deletes it, with its sign-ins under way, its SAML assertions and its links to people, by the tables' foreign keys. `ConnectionDeleted` |
 | `redirect(&request)` | [`PendingRedirect`](#pendingredirect); await it for the `Redirect` to the identity provider |
-| `user(&request)` | [`SsoUser`](#ssouser): the callback's user, checked against the sign-in this browser started and verified, once. `LoginSucceeded`, or `LoginFailed` with the refusal's code, which is also logged with `tracing::warn!` and its hint |
+| `user(&request)` | [`SsoUser`](#ssouser): the callback's user, checked against the sign-in this browser started and verified, once. `LoginSucceeded`, or `LoginFailed` with the refusal's code, which is also logged with `tracing::warn!` and its hint, on one line |
 | `sp_metadata(&request)` | `String`: the application's SAML metadata, its entity ID, its ACS and the certificate it signs requests with, for the identity provider's admin. `Error::WrongDriver` for OpenID Connect |
 
-Each call works in the current organization alone. A connection held from another, or outside any, is `Error::ConnectionNotFound` to `activate`, `disable`, `check`, `update`, `rename`, `delete`, `redirect` and `user`.
+Each call works in the current organization alone. A connection held from another, or outside any, is `Error::ConnectionNotFound` to `activate`, `disable`, `check`, `update`, `rename`, `delete`, `redirect` and `user`. So is one that isn't active, as the database has it, to `redirect` and `user`, however it was read.
 
 ### `Settings`, `Driver` and `Status`
 
@@ -50,7 +50,7 @@ Each call works in the current organization alone. A connection held from anothe
 
 | Method | What it does |
 | --- | --- |
-| `.with([(name, value), ..])` | Adds parameters to the identity provider's sign-in URL, such as `login_hint`, `prompt` or `domain_hint`. It panics on a name OpenID Connect's flow sets: `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `nonce`, `code_challenge` and `code_challenge_method`. A SAML redirect has them after its signature, which doesn't cover them |
+| `.with([(name, value), ..])` | Adds parameters to the identity provider's sign-in URL, such as `login_hint`, `prompt` or `domain_hint`. It panics on a name the connection's flow sets: OpenID Connect's `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `nonce`, `code_challenge` and `code_challenge_method`, or SAML's `SAMLRequest`, `RelayState`, `SigAlg` and `Signature`. A SAML redirect has them after its signature, which doesn't cover them |
 | `.await` | `Redirect` to the identity provider, with the `laravel_sso` cookie. OpenID Connect: the authorization code flow with PKCE (S256), a nonce and the state. SAML: an AuthnRequest over HTTP-Redirect, signed with RSA-SHA256 when `sign_requests`, with an `unspecified` NameIDPolicy and no RequestedAuthnContext, the state as its `RelayState`. An Inertia visit gets a `409` with `X-Inertia-Location` |
 
 The sign-in, its state's SHA-256 as the key, is kept in `sso_logins` for 10 minutes with the page the guest was on, if it's on this site.
@@ -70,13 +70,13 @@ An OpenID Connect identity provider. Its endpoints and keys come from `{issuer}/
 
 ## `Saml`
 
-A SAML 2.0 identity provider, with the application as its service provider. Fields: `entity_id`, `sso_url` (its HTTP-Redirect `SingleSignOnService`), `certificates: Vec<String>` (PEM or base64), `sp_entity_id: Option<String>`, `sign_requests: bool`, `sp_certificate: Option<String>` (PEM, made on save), and `subject_attribute`, `email_attribute`, `name_attribute`, `groups_attribute: Option<String>`. The request-signing key is private, stored encrypted in `secrets`, never serialized, `[redacted]` in `Debug`.
+A SAML 2.0 identity provider, with the application as its service provider. Fields: `entity_id`, `sso_url` (its HTTP-Redirect `SingleSignOnService`), `certificates: Vec<String>` (PEM or base64), `sp_entity_id: Option<String>`, `sign_requests: bool`, `sp_certificate: Option<String>` (PEM, made on save), `subject_attribute`, `email_attribute`, `name_attribute`, `groups_attribute: Option<String>`, and `trust_emails: bool`. The request-signing key is private, stored encrypted in `secrets`, never serialized, `[redacted]` in `Debug`.
 
 | Method | Returns or sets |
 | --- | --- |
 | `Saml::new(entity_id, sso_url, certificate)` | The identity provider by its entity ID, its sign-in URL and the certificate it signs with |
 | `Saml::from_metadata_xml(xml)` | `Result<Saml, Error>`: the entity ID, the HTTP-Redirect sign-in URL, every signing certificate, and `sign_requests` from `WantAuthnRequestsSigned`. A DOCTYPE or a misplaced comment refuses it; so does a document with no HTTP-Redirect sign-in URL or no signing certificate (`InvalidSettings`) |
-| `Saml::from_metadata_url(url)` | The same, fetched now through the package's guard: https on the public internet, no redirects, 10 seconds and 1 MiB at most |
+| `Saml::from_metadata_url(url)` | The same, fetched now through the package's guard: https on the public internet, no redirects or environment proxy, 10 seconds and 1 MiB at most |
 | `.certificate(pem)` | Another certificate it signs with, as while it rolls one over |
 | `.sp_entity_id(id)` | The application's entity ID, in place of `{origin}/sso/{connection}/metadata`: one registered at the identity provider already |
 | `.sign_requests(bool)` | Signs AuthnRequests with an RSA-2048 key and a 10-year self-signed certificate the connection makes when it's saved |
@@ -84,6 +84,7 @@ A SAML 2.0 identity provider, with the application as its service provider. Fiel
 | `.email_attribute(name)` | The attribute with the email; a sign-in without it is `MissingClaim` |
 | `.name_attribute(name)` | The attribute with the full name |
 | `.groups_attribute(name)` | The attribute that lists the groups |
+| `.trust_emails(bool)` | Counts its emails as verified, for an identity provider where people can't set their own address; `SsoUser::verified_email()` is `None` without it, as SAML can't say an address was checked |
 
 Without an attribute named, the email comes from `email`, `mail`, `emailaddress`, `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress` or `urn:oid:0.9.2342.19200300.100.1.3`, or an `emailAddress` NameID; the name from `displayName`, `name`, `fullName`, `cn` or `http://schemas.microsoft.com/identity/claims/displayname`; and the groups from `groups`, `http://schemas.xmlsoap.org/claims/Group` or Entra ID's `.../claims/groups` and `.../claims/role`. Names match `Name` or `FriendlyName` in any case. A transient NameID is `MissingClaim`, and a subject over 255 characters `InvalidResponse`.
 
@@ -98,7 +99,7 @@ Who the identity provider signed in, shaped like the framework's social login `U
 | `connection_id: Uuid`, `organization_id: i64`, `driver: Driver` | Where they signed in |
 | `id: String` | Their subject: OpenID Connect's `sub`, or the SAML subject, 1 to 255 characters |
 | `name: Option<String>` | Their full name, if sent |
-| `email: Option<laravel::auth::social::Email>` | `{ address, verified }`: OpenID Connect's `email_verified` (`true` or `"true"`); a SAML email counts as verified |
+| `email: Option<laravel::auth::social::Email>` | `{ address, verified }`: OpenID Connect's `email_verified` (`true` or `"true"`), or for SAML the connection's `trust_emails` |
 | `groups: Vec<String>` | From the groups claim or attribute |
 | `raw: serde_json::Value` | The ID token's claims, or `{"name_id", "name_id_format", "session_index", "attributes"}` for SAML |
 | `token: Option<laravel::auth::social::Token>` | OpenID Connect's access token, refresh token, expiry and scopes; `None` for SAML |
@@ -147,7 +148,7 @@ With the `organization` feature, both run in each organization through `Organiza
 
 | Variant | Status | Code | When |
 | --- | --- | --- | --- |
-| `ConnectionNotFound { connection }` | 404 | `sso.connection_not_found` | Not in the current organization, or not active to `find_active` |
+| `ConnectionNotFound { connection }` | 404 | `sso.connection_not_found` | Not in the current organization, or not active to `find_active`, `redirect` and `user` |
 | `WrongDriver { connection, driver }` | 404 | `sso.wrong_driver` | `sp_metadata` of an OpenID Connect connection |
 | `InvalidSettings { field, reason }` | 422 | `sso.invalid_settings` | Settings or a name that can't be saved, or metadata that can't be read |
 | `UnsafeUrl { url, reason }` | 422 | `sso.unsafe_url` | An address the package won't fetch |

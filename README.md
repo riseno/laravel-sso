@@ -142,7 +142,8 @@ Application::configure().with_middleware(|middleware, _| {
 
 - **The subject** is the attribute `subject_attribute` names, or else the NameID. A transient NameID changes at every sign-in, so it signs no one in (`MissingClaim`).
 - **The email, name and groups** come from the attributes `email_attribute`, `name_attribute` and `groups_attribute` name, or else from those identity providers usually send, such as `email`, `mail` and `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`, matched by `Name` or `FriendlyName` in any case. An `emailAddress` NameID is the email too. A named subject or email attribute is required.
-- **The email counts as verified**, as the identity provider asserts it. `user.raw` has the NameID, its format, the session index and every attribute; `user.token` is `None`.
+- **The email counts as verified** only with `.trust_emails(true)`, for an identity provider where people can't set their own address, as in a company directory. SAML can't say an address was checked, and one that lets people sign up, such as Keycloak or Auth0, asserts whatever they typed, so otherwise `verified_email()` is `None` and the address is in `user.email` alone.
+- `user.raw` has the NameID, its format, the session index and every attribute; `user.token` is `None`.
 - **Certificates roll over** with `.certificate(..)` beside the first, which `Connection::update` saves.
 
 ## Sign people in
@@ -153,8 +154,11 @@ Application::configure().with_middleware(|middleware, _| {
 # use laravel::prelude::*;
 # use laravel::str::Uuid;
 # use laravel_sso::Connection;
+use laravel::http::middleware::Throttle;
+
 pub fn routes(route: &mut Router) {
-    route.get("/sso/{connection}/redirect", redirect);
+    // Each redirect keeps a sign-in for 10 minutes, so a guest's are throttled...
+    route.get("/sso/{connection}/redirect", redirect).middleware(Throttle::per_minute(30));
     route.get("/sso/{connection}/callback", callback);   // OpenID Connect
     route.post("/sso/{connection}/callback", callback);  // SAML's ACS
 }
@@ -223,13 +227,14 @@ connection.delete().await?;                         // with its sign-ins under w
 # Ok(()) }
 ```
 
-- **An edit form doesn't show what's secret,** so `update` keeps the stored client secret when the new one is empty, and a SAML connection's request-signing key and certificate, which the identity provider has.
-- **A sign-in under way** at an issuer or entity ID the connection no longer names fails at its callback, as does one at a connection disabled since.
-- **Links to people stay** through an update, as an identity provider's subjects do when it moves to a new address. For another identity provider, whose subjects could name other people, delete the connection and make a new one.
+- **An edit form doesn't show what's secret,** so `update` keeps the stored client secret when the new one is empty, at the same issuer: another issuer needs it again (`InvalidSettings`), as the next sign-in would send it there. A SAML connection keeps its request-signing key and certificate, which the identity provider has.
+- **A sign-in under way** at an issuer or entity ID the connection no longer names fails at its callback, as does one at a connection disabled since, however the application read the connection.
+- **Links to people stay** while the subjects are the same identity provider's: a new client, certificate or attribute for their names keeps them. Another issuer or entity ID, another protocol, or a SAML subject read from another attribute deletes them, since `dana` there needn't be `dana` here, and people link again as they sign in.
 
 ## What's checked
 
 - The callback's state, OpenID Connect's `state` or SAML's `RelayState`, works once, for 10 minutes, at its connection, in the browser that started it (a cookie of its own), so a link made in another browser can't sign someone in.
+- Only a connection that's active as the database has it starts or finishes a sign-in, whether the application read it with `find_active`, `find_or_fail` or before it was disabled.
 - OpenID Connect:
   - PKCE (S256), and the ID token's nonce, compared in constant time.
   - The ID token's signature against the issuer's published keys: RS256, RS384, RS512, PS256, PS384, PS512, ES256 and ES384. `none`, HMAC and `crit` are refused. A key the cache hasn't seen is fetched once a minute at most.
@@ -240,7 +245,7 @@ connection.delete().await?;                         // with its sign-ins under w
   - Exactly one assertion, signed, or inside a signed response, by a certificate the connection trusts, with SHA-256 or stronger, and read from what was signed (XML signature wrapping).
   - Its issuer, audience, recipient, destination and times, a status of success, and `InResponseTo` the sign-in's own request, so an unsolicited response signs no one in.
   - Each assertion once (`sso_replays`), on any server.
-- Every address a tenant types, before it's fetched: https, no user or password, and nothing on a private network, checked again as the host resolves. No redirects, 10 seconds and 1 MiB at most.
+- Every address a tenant types, before it's fetched: https, no user or password, and nothing on a private network, an IPv4 one inside IPv6 among them, checked again as the host resolves, which a name on the private network fails in the words a name with no address does. No redirects, no `HTTPS_PROXY` from the environment, which would resolve the host itself, 10 seconds and 1 MiB at most.
 - The page to go back to is on this site, compared parsed, not as a prefix.
 
 ## Events
@@ -286,7 +291,7 @@ async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result
 }
 ```
 
-With laravel-organization's `row_level_security()`, answer it so: each request runs in a transaction there, which a handler's error rolls back, and with it the callback's use of its sign-in and whatever `LoginFailed`'s listeners wrote. A response, whatever its status, commits.
+With laravel-organization's `row_level_security()`, answer it so: each request runs in a transaction there, which a handler's error rolls back, and with it the callback's use of its sign-in and of its SAML assertion, and whatever `LoginFailed`'s listeners wrote, so the same callback works again in that browser for the rest of its 10 minutes. That's so of an error after `user` signed someone in too, as a failed `Identity::link` returned with `?`: answer it with a response as well. A response, whatever its status, commits.
 
 | Error | Status | Code |
 | --- | --- | --- |

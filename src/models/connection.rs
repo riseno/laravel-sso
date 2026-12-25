@@ -399,7 +399,8 @@ impl Connection {
 
     /// Sends the browser to the identity provider to sign in, from the redirect route. The
     /// identity provider sends it back to `/sso/{connection}/callback` on the request's host,
-    /// which `SsoServiceProvider::callback_path` changes.
+    /// which `SsoServiceProvider::callback_path` changes. A connection that isn't active now is
+    /// [`Error::ConnectionNotFound`], however it was read.
     ///
     /// ```no_run
     /// # async fn example(connection: laravel_sso::Connection, request: laravel::http::Request) -> laravel::Result<()> {
@@ -431,6 +432,7 @@ impl Connection {
     ///
     /// # Errors
     ///
+    /// [`Error::ConnectionNotFound`] for a connection that isn't active now, however it was read,
     /// [`Error::InvalidState`] for a callback this browser's sign-in didn't start,
     /// [`Error::Denied`] when the user cancelled, [`Error::Provider`] when the identity provider
     /// fails, [`Error::InvalidToken`] for an ID token that fails verification,
@@ -456,7 +458,9 @@ impl Connection {
             }
             Err(error) => {
                 if let Some(refused) = Error::from_laravel(&error) {
-                    tracing::warn!(connection = %self.id, code = refused.code(), "single sign-on refused: {}", refused.hint());
+                    // On one line: the hint has what the callback and the identity provider sent...
+                    let hint = refused.hint().replace(char::is_control, " ");
+                    tracing::warn!(connection = %self.id, code = refused.code(), "single sign-on refused: {hint}");
                     let failed = LoginFailed {
                         organization_id: self.organization_id,
                         connection_id: self.id,
@@ -488,18 +492,22 @@ impl PendingRedirect<'_> {
     ///
     /// # Panics
     ///
-    /// Panics on a parameter the package sets itself: `client_id`, `redirect_uri`,
-    /// `response_type`, `scope`, `state`, `nonce`, `code_challenge` or
-    /// `code_challenge_method`.
+    /// Panics on a parameter the package sets itself: OpenID Connect's `client_id`,
+    /// `redirect_uri`, `response_type`, `scope`, `state`, `nonce`, `code_challenge` and
+    /// `code_challenge_method`, or SAML's `SAMLRequest`, `RelayState`, `SigAlg` and `Signature`.
     #[track_caller]
     pub fn with<K: Into<String>, V: Into<String>>(
         mut self,
         parameters: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
+        let reserved: &[&str] = match self.connection.settings {
+            Settings::Oidc(_) => &oidc::RESERVED,
+            Settings::Saml(_) => &saml::RESERVED,
+        };
         for (name, value) in parameters {
             let name = name.into();
             assert!(
-                !oidc::RESERVED.contains(&name.as_str()),
+                !reserved.contains(&name.as_str()),
                 "single sign-on sets the `{name}` parameter itself"
             );
             self.parameters.push((name, value.into()));

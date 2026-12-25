@@ -145,8 +145,8 @@ fn verify(
 
 /// Who the verified assertion says signed in. The subject is the configured attribute, or else
 /// the NameID, unless it's transient, as it changes at every sign-in. The email is the configured
-/// attribute, or else a well-known one or an `emailAddress` NameID, and counts as verified, as the
-/// identity provider asserts it.
+/// attribute, or else a well-known one or an `emailAddress` NameID, and counts as verified where
+/// the connection trusts the identity provider's emails.
 fn signed_in(
     connection: &Connection,
     saml: &Saml,
@@ -189,7 +189,7 @@ fn signed_in(
         name: first(configured(&saml.name_attribute, &NAME)),
         email: address.map(|address| Email {
             address,
-            verified: true,
+            verified: saml.trust_emails,
         }),
         groups: configured(&saml.groups_attribute, &GROUPS)
             .unwrap_or_default()

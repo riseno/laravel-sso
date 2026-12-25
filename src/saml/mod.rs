@@ -24,6 +24,9 @@ pub use settings::Saml;
 
 use crate::{Connection, Error};
 
+/// The sign-in URL's parameters the package sets itself, which the HTTP-Redirect binding signs.
+pub(crate) const RESERVED: [&str; 4] = ["SAMLRequest", "RelayState", "SigAlg", "Signature"];
+
 /// How long before an identity provider's certificate expires that its check warns.
 const EXPIRY_WARNING_DAYS: i64 = 30;
 

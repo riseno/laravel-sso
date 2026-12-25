@@ -24,8 +24,9 @@ pub struct SsoUser {
     pub id: String,
     /// Their full name, if the identity provider sent it.
     pub name: Option<String>,
-    /// Their email address, and whether the identity provider says it verified it. A SAML
-    /// identity provider asserts it, so its email counts as verified.
+    /// Their email address, and whether the identity provider says it verified it: OpenID
+    /// Connect's `email_verified`, or for SAML, which can't say, the connection's
+    /// [`trust_emails`](crate::Saml::trust_emails).
     pub email: Option<Email>,
     /// The groups or roles the identity provider says they're in, from the connection's groups
     /// claim or attribute, for mapping to the application's roles.

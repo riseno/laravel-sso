@@ -8,7 +8,8 @@ use laravel::time::Timestamp;
 
 use crate::events::{ConnectionDeleted, ConnectionUpdated};
 use crate::models::connection::ConnectionRow;
-use crate::{Connection, Error, Settings, Status};
+use crate::models::identity::IdentityRow;
+use crate::{Connection, Driver, Error, Settings, Status};
 
 impl Connection {
     /// Every connection in the current organization, whatever its status, the oldest first: for
@@ -42,9 +43,10 @@ impl Connection {
     }
 
     /// Changes its settings, as the admin's edit form does. A form doesn't show the stored
-    /// secret, so an empty one keeps it. The connection keeps its status, and is untested again:
-    /// [`tested_at`](Self::tested_at) is `None` until [`check`](Self::check) passes. A sign-in
-    /// under way at an issuer it no longer names fails at the callback.
+    /// secret, so an empty one keeps it, at the same issuer: another issuer needs it again, as
+    /// the next sign-in would send it there. The connection keeps its status, and is untested
+    /// again: [`tested_at`](Self::tested_at) is `None` until [`check`](Self::check) passes. A
+    /// sign-in under way at an issuer it no longer names fails at the callback.
     ///
     /// ```no_run
     /// # use laravel_sso::{Connection, Oidc};
@@ -54,21 +56,24 @@ impl Connection {
     /// # Ok(()) }
     /// ```
     ///
-    /// Links to its users stay, as the identity provider's subjects do when it moves to a new
-    /// address. Delete the connection and make a new one for another identity provider, whose
-    /// subjects could name other people.
+    /// Its links to people stay while its subjects are the same identity provider's: a new
+    /// client, certificate or attribute for their names keeps them. Another issuer or entity ID,
+    /// another protocol, or a SAML subject read from elsewhere deletes them, as `dana` there
+    /// needn't be `dana` here, and people link again as they sign in.
     ///
     /// # Errors
     ///
-    /// [`Connection::create`]'s for the settings, [`Error::ConnectionNotFound`] once it's
-    /// deleted, and the database's.
+    /// [`Connection::create`]'s for the settings, [`Error::InvalidSettings`] for an empty secret
+    /// at another issuer, [`Error::ConnectionNotFound`] once it's deleted, and the database's.
     pub async fn update(&mut self, settings: impl Into<Settings>) -> laravel::Result<()> {
         let mut settings = settings.into();
+        let mut secret_moves = false;
         match &mut settings {
             Settings::Oidc(oidc) => {
                 if let Settings::Oidc(stored) = &self.settings
                     && oidc.client_secret.is_empty()
                 {
+                    secret_moves = oidc.issuer != stored.issuer;
                     oidc.client_secret.clone_from(&stored.client_secret);
                 }
             }
@@ -83,15 +88,32 @@ impl Connection {
             }
         }
         settings.validate()?;
+        if secret_moves {
+            return Err(Error::InvalidSettings {
+                field: "client_secret",
+                reason: "another issuer needs the client secret again".to_owned(),
+            }
+            .into());
+        }
         let (config, secrets) = settings.split()?;
-        self.save(
-            update!(ConnectionRow::in_organization()?.filter(ConnectionRow::id.eq(self.id)) {
-                driver: settings.driver(),
-                config,
-                secrets,
-                tested_at: None::<Timestamp>,
-            }),
-        )
+        let (id, moved) = (self.id, subjects(&self.settings) != subjects(&settings));
+        self.save(db::transaction(async |_| {
+            let updated =
+                update!(ConnectionRow::in_organization()?.filter(ConnectionRow::id.eq(id)) {
+                    driver: settings.driver(),
+                    config,
+                    secrets,
+                    tested_at: None::<Timestamp>,
+                })
+                .await?;
+            if moved {
+                IdentityRow::in_organization()?
+                    .filter(IdentityRow::connection_id.eq(id))
+                    .delete()
+                    .await?;
+            }
+            Ok(updated)
+        }))
         .await
     }
 
@@ -155,6 +177,19 @@ impl Connection {
         }
         .dispatch()
         .await
+    }
+}
+
+/// Whose subjects the settings sign people in by: the protocol, the identity provider, and for
+/// SAML the attribute read in place of the NameID.
+fn subjects(settings: &Settings) -> (Driver, &str, Option<&str>) {
+    match settings {
+        Settings::Oidc(oidc) => (Driver::Oidc, &oidc.issuer, None),
+        Settings::Saml(saml) => (
+            Driver::Saml,
+            &saml.entity_id,
+            saml.subject_attribute.as_deref(),
+        ),
     }
 }
 

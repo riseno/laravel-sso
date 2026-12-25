@@ -96,7 +96,7 @@ async fn people_sign_in_through_an_authn_request_and_a_signed_assertion() {
         "id": "admin@acme.test",
         "name": "Dana Scully",
         "email": "dana@acme.test",
-        "verified_email": "dana@acme.test",
+        "verified_email": null,
         "groups": ["approvers", "requesters"],
         "access_token": null,
         "intended": null,
@@ -113,6 +113,60 @@ async fn people_sign_in_through_an_authn_request_and_a_signed_assertion() {
             && event.subject == "admin@acme.test"
     });
     events.assert_not_dispatched::<LoginFailed>();
+}
+
+/// SAML has no word for an email the identity provider checked, and Keycloak or Auth0 assert one a
+/// user signed up with as readily as one they proved, so an email counts as verified only at a
+/// connection whose identity provider the admin says verifies every address it sends: otherwise
+/// anyone who signs up there as `ceo@acme.test` is found as Acme's CEO by a link made by email.
+#[tokio::test]
+async fn a_saml_email_counts_as_verified_only_where_the_connection_trusts_it() {
+    let cluster = saml_cluster().await;
+    let idp = SamlIdp::new();
+    let untrusted = cluster.saml_connection(idp.saml()).await;
+    let trusted = cluster.saml_connection(idp.saml().trust_emails(true)).await;
+    assert!(saml(&trusted).trust_emails && !saml(&untrusted).trust_emails);
+
+    let signed_in = cluster.saml_sign_in(&untrusted, &idp).await;
+    signed_in
+        .assert_ok()
+        .assert_json_path("email", "dana@acme.test")
+        .assert_json_path("verified_email", Value::Null);
+    cluster
+        .saml_sign_in(&trusted, &idp)
+        .await
+        .assert_ok()
+        .assert_json_path("verified_email", "dana@acme.test");
+}
+
+/// The parameters a SAML redirect sets are its own: a second `RelayState` or `SAMLRequest` after
+/// the signature, from an application that passes its query on, could be the one the identity
+/// provider reads.
+#[tokio::test]
+async fn a_saml_redirect_s_own_parameters_can_t_be_added_again() {
+    let cluster = saml_cluster().await;
+    let idp = SamlIdp::new();
+    let connection = cluster
+        .saml_connection(idp.saml().sign_requests(true))
+        .await;
+
+    for name in ["SAMLRequest", "RelayState", "SigAlg", "Signature"] {
+        let response = cluster
+            .get(0, format!("/sso/{}/redirect?{name}=forged", connection.id))
+            .await;
+        response.assert_server_error();
+        assert!(response.header("location").is_none(), "{name}");
+    }
+    let hinted = cluster
+        .get(
+            0,
+            format!("/sso/{}/redirect?domain_hint=acme.test", connection.id),
+        )
+        .await;
+    assert_eq!(
+        query(hinted.header("location").unwrap())["domain_hint"],
+        "acme.test"
+    );
 }
 
 #[tokio::test]
@@ -149,7 +203,7 @@ async fn the_user_comes_from_the_attributes_set_or_those_identity_providers_use(
     .await;
     entra.assert_ok();
     assert_eq!(entra.json()["id"], "k2lAZp1sRYR3Fk0dpD9xLzkw");
-    assert_eq!(entra.json()["verified_email"], "dana@acme.test");
+    assert_eq!(entra.json()["email"], "dana@acme.test");
     assert_eq!(entra.json()["name"], "Dana Scully");
     assert_eq!(entra.json()["groups"], json!(["7f3c", "9a1e"]));
 
@@ -675,4 +729,12 @@ async fn the_check_fails_once_every_certificate_has_expired() {
     check(expired.saml().certificate(SamlIdp::new().certificate))
         .await
         .unwrap();
+
+    // The certificate is the one the connection trusts, so its own dates don't refuse a response:
+    // `sso:check` says when it's time to roll it over.
+    let connection = cluster.saml_connection(expired.saml()).await;
+    cluster
+        .saml_sign_in(&connection, &expired)
+        .await
+        .assert_ok();
 }
