@@ -720,3 +720,43 @@ fn merge(value: &mut Value, changes: Value) {
         change => *value = change,
     }
 }
+
+/// [`base`] with `organizations`, laravel-organization's provider as a test sets it up, such as
+/// with row-level security or a database for each organization, then the package's provider and
+/// the sign-in routes.
+#[cfg(feature = "organization")]
+pub fn organization_application(
+    url: &str,
+    organizations: laravel_organization::OrganizationServiceProvider<User>,
+) -> ApplicationBuilder {
+    base(url)
+        .with_providers(|providers| {
+            providers.add(organizations);
+            providers.add(SsoServiceProvider::new());
+        })
+        .with_routing(|routing, _| {
+            routing.web(routes);
+        })
+}
+
+impl Idp {
+    /// [`approve`](Self::approve), on whichever host the sign-in started at: the callback's whole
+    /// URL.
+    pub fn approve_url(&self, redirect: &TestResponse) -> String {
+        let parameters = query(redirect.header("location").expect("a redirect"));
+        let code = laravel::str::random(20);
+        self.state().grants.insert(
+            code.clone(),
+            Grant {
+                nonce: parameters["nonce"].clone(),
+                challenge: parameters["code_challenge"].clone(),
+                redirect_uri: parameters["redirect_uri"].clone(),
+            },
+        );
+        format!(
+            "{}?code={code}&state={}",
+            parameters["redirect_uri"],
+            urlencode(&parameters["state"])
+        )
+    }
+}

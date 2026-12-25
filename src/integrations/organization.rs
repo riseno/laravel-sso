@@ -1,6 +1,8 @@
 //! The `organization` feature: each laravel-organization `Organization` sets up its own identity
 //! providers. Without the feature, everything is organization `0`.
 
+use crate::{Connection, Error};
+
 /// The current organization's ID. Connections live in an organization, so none fails closed.
 #[cfg(feature = "organization")]
 pub(crate) fn organization() -> laravel::Result<i64> {
@@ -16,4 +18,16 @@ pub(crate) fn organization() -> laravel::Result<i64> {
 )]
 pub(crate) fn organization() -> laravel::Result<i64> {
     Ok(0)
+}
+
+/// Whether `connection` is the current organization's: one read in another organization, or kept
+/// from before, starts and finishes no sign-in there, nor outside any.
+pub(crate) fn in_reach(connection: &Connection) -> laravel::Result<()> {
+    if connection.organization_id != organization()? {
+        return Err(Error::ConnectionNotFound {
+            connection: connection.id,
+        }
+        .into());
+    }
+    Ok(())
 }
