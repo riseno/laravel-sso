@@ -2,6 +2,7 @@ pub(crate) mod connection;
 pub(crate) mod identity;
 mod lifecycle;
 pub(crate) mod login;
+pub(crate) mod replay;
 pub(crate) mod user;
 
 pub use connection::{Connection, Driver, PendingRedirect, Settings, Status};
@@ -20,5 +21,9 @@ macro_rules! in_organization {
     )*};
 }
 
-in_organization!(connection::ConnectionRow, login::LoginRow);
-in_organization!(identity::IdentityRow);
+in_organization!(
+    connection::ConnectionRow,
+    login::LoginRow,
+    identity::IdentityRow,
+    replay::ReplayRow
+);

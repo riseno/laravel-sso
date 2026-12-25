@@ -9,7 +9,8 @@
 //! `IdentifyOrganization::guests()`: the same tests prove both modes.
 //!
 //! [`Idp`] is an OpenID Connect identity provider answering through the HTTP client's fake, with
-//! RSA keys of its own. Every instance's clock stands at [`NOW`].
+//! RSA keys of its own, and [`SamlIdp`] a SAML one, signing its answers with an rcgen key. Every
+//! instance's clock stands at [`NOW`].
 
 #![allow(dead_code, reason = "each test file uses some of these")]
 
@@ -259,17 +260,19 @@ pub fn application(url: &str, sso: SsoServiceProvider) -> ApplicationBuilder {
             providers.add(sso.clone());
         })
         .with_routing(|routing, _| {
-            routing.web(routes);
+            routing.web(|route| guests(route, sign_in_routes));
         })
 }
 
-fn routes(route: &mut Router) {
+/// `routes` behind laravel-organization's `IdentifyOrganization::guests()` under the feature, as
+/// sign-in routes are, since they come before anyone signs in.
+pub fn guests(route: &mut Router, routes: fn(&mut Router)) {
     #[cfg(feature = "organization")]
     route
         .middleware(laravel_organization::IdentifyOrganization::guests())
-        .group(sign_in_routes);
+        .group(routes);
     #[cfg(not(feature = "organization"))]
-    sign_in_routes(route);
+    routes(route);
 }
 
 fn sign_in_routes(route: &mut Router) {
@@ -675,21 +678,37 @@ impl Idp {
             location.starts_with("https://idp.example.com/authorize?"),
             "{location}"
         );
+        let (code, parameters) = self.grant(location);
+        let path = parameters["redirect_uri"]
+            .strip_prefix(ORIGIN)
+            .expect("a callback on this site");
+        format!("{path}?{}", make(&code, &urlencode(&parameters["state"])))
+    }
+
+    /// [`approve`](Self::approve), on whichever host the sign-in started at: the callback's whole
+    /// URL.
+    pub fn approve_url(&self, redirect: &TestResponse) -> String {
+        let (code, parameters) = self.grant(redirect.header("location").expect("a redirect"));
+        format!(
+            "{}?code={code}&state={}",
+            parameters["redirect_uri"],
+            urlencode(&parameters["state"])
+        )
+    }
+
+    /// A new code for the sign-in URL `location`, with the URL's parameters.
+    fn grant(&self, location: &str) -> (String, HashMap<String, String>) {
         let parameters = query(location);
         let code = laravel::str::random(20);
-        let redirect_uri = parameters["redirect_uri"].clone();
         self.state().grants.insert(
             code.clone(),
             Grant {
                 nonce: parameters["nonce"].clone(),
                 challenge: parameters["code_challenge"].clone(),
-                redirect_uri: redirect_uri.clone(),
+                redirect_uri: parameters["redirect_uri"].clone(),
             },
         );
-        let path = redirect_uri
-            .strip_prefix(ORIGIN)
-            .expect("a callback on this site");
-        format!("{path}?{}", make(&code, &urlencode(&parameters["state"])))
+        (code, parameters)
     }
 }
 
@@ -729,21 +748,16 @@ pub fn identity_application(url: &str) -> ApplicationBuilder {
         SsoServiceProvider::new().callback_path("/sso/{connection}/signed-in"),
     )
     .with_routing(|routing, _| {
-        routing.web(signed_in_routes);
+        routing.web(|route| guests(route, signed_in_routes));
     })
 }
 
+/// The callback by GET for OpenID Connect, and by POST outside CSRF protection for SAML.
 fn signed_in_routes(route: &mut Router) {
-    #[cfg(feature = "organization")]
-    route
-        .middleware(laravel_organization::IdentifyOrganization::guests())
-        .group(signed_in_route);
-    #[cfg(not(feature = "organization"))]
-    signed_in_route(route);
-}
-
-fn signed_in_route(route: &mut Router) {
     route.get("/sso/{connection}/signed-in", signed_in);
+    route
+        .post("/sso/{connection}/signed-in", signed_in)
+        .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
 }
 
 /// Who signed in at [`identity_application`]'s callback, until a test takes them.
@@ -765,13 +779,23 @@ impl Cluster {
     /// callback.
     pub async fn sso_user(&self, connection: &Connection, idp: &Idp) -> SsoUser {
         self.sign_in(connection, idp).await.assert_ok();
-        let mut users = SIGNED_IN.lock().unwrap();
-        let at = users
-            .iter()
-            .position(|user| user.connection_id == connection.id)
-            .expect("a sign-in at the connection");
-        users.remove(at)
+        signed_in_at(connection)
     }
+
+    /// [`sso_user`](Self::sso_user), for a SAML sign-in at `idp`.
+    pub async fn saml_sso_user(&self, connection: &Connection, idp: &SamlIdp) -> SsoUser {
+        self.saml_sign_in(connection, idp).await.assert_ok();
+        signed_in_at(connection)
+    }
+}
+
+fn signed_in_at(connection: &Connection) -> SsoUser {
+    let mut users = SIGNED_IN.lock().unwrap();
+    let at = users
+        .iter()
+        .position(|user| user.connection_id == connection.id)
+        .expect("a sign-in at the connection");
+    users.remove(at)
 }
 
 /// How many rows `table` has, in every organization.
@@ -810,20 +834,11 @@ pub async fn replay(connection: &Connection, expires_at: &str) {
 /// protection, as a SAML response is a cross-site POST.
 pub fn saml_application(url: &str, sso: SsoServiceProvider) -> ApplicationBuilder {
     application(url, sso).with_routing(|routing, _| {
-        routing.web(acs_routes);
+        routing.web(|route| guests(route, acs_routes));
     })
 }
 
 fn acs_routes(route: &mut Router) {
-    #[cfg(feature = "organization")]
-    route
-        .middleware(laravel_organization::IdentifyOrganization::guests())
-        .group(acs_route);
-    #[cfg(not(feature = "organization"))]
-    acs_route(route);
-}
-
-fn acs_route(route: &mut Router) {
     route
         .post("/sso/{connection}/callback", callback)
         .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
@@ -1109,6 +1124,37 @@ impl SamlIdp {
     }
 }
 
+/// The redirect's AuthnRequest, if it's signed by the key of the SP certificate `certificate`.
+pub fn signed_by(
+    redirect: &TestResponse,
+    certificate: &str,
+) -> laravel_rust_saml2_core::Result<laravel_rust_saml2_core::RedirectBindingParams> {
+    use laravel_rust_saml2_core::{
+        DEFAULT_MAX_INFLATED_BYTES, DEFAULT_MAX_PAYLOAD_BYTES, SignatureAlgorithm, X509Certificate,
+        parse_and_verify_redirect_query,
+    };
+
+    let location = redirect.header("location").expect("a redirect");
+    let (_, raw_query) = location.split_once('?').expect("a query");
+    parse_and_verify_redirect_query(
+        raw_query,
+        "SAMLRequest",
+        true,
+        &[X509Certificate::from_pem_or_base64(certificate)?],
+        &SignatureAlgorithm::default_allowed(),
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        DEFAULT_MAX_INFLATED_BYTES,
+    )
+}
+
+/// A SAML connection's settings.
+pub fn saml(connection: &Connection) -> &Saml {
+    match &connection.settings {
+        laravel_sso::Settings::Saml(saml) => saml,
+        settings => panic!("not SAML: {settings:?}"),
+    }
+}
+
 /// Asserts the response refused the sign-in with the package's error `code`, its hint naming
 /// `reason`.
 #[track_caller]
@@ -1131,28 +1177,6 @@ pub fn organization_application(
             providers.add(SsoServiceProvider::new());
         })
         .with_routing(|routing, _| {
-            routing.web(routes);
+            routing.web(|route| guests(route, sign_in_routes));
         })
-}
-
-impl Idp {
-    /// [`approve`](Self::approve), on whichever host the sign-in started at: the callback's whole
-    /// URL.
-    pub fn approve_url(&self, redirect: &TestResponse) -> String {
-        let parameters = query(redirect.header("location").expect("a redirect"));
-        let code = laravel::str::random(20);
-        self.state().grants.insert(
-            code.clone(),
-            Grant {
-                nonce: parameters["nonce"].clone(),
-                challenge: parameters["code_challenge"].clone(),
-                redirect_uri: parameters["redirect_uri"].clone(),
-            },
-        );
-        format!(
-            "{}?code={code}&state={}",
-            parameters["redirect_uri"],
-            urlencode(&parameters["state"])
-        )
-    }
 }

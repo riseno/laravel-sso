@@ -24,16 +24,18 @@ pub struct SsoUser {
     pub id: String,
     /// Their full name, if the identity provider sent it.
     pub name: Option<String>,
-    /// Their email address, and whether the identity provider says it verified it.
+    /// Their email address, and whether the identity provider says it verified it. A SAML
+    /// identity provider asserts it, so its email counts as verified.
     pub email: Option<Email>,
     /// The groups or roles the identity provider says they're in, from the connection's groups
     /// claim or attribute, for mapping to the application's roles.
     pub groups: Vec<String>,
     /// Everything the identity provider said about them: the ID token's claims for OpenID
-    /// Connect.
+    /// Connect, and for SAML `{"name_id", "name_id_format", "session_index", "attributes"}`, the
+    /// attributes by name, each a list of values.
     pub raw: Value,
-    /// OpenID Connect's tokens, for calling the identity provider's APIs as them. Encrypt them
-    /// before storing them.
+    /// OpenID Connect's tokens, for calling the identity provider's APIs as them, `None` for
+    /// SAML. Encrypt them before storing them.
     pub token: Option<Token>,
     /// The page on this site they were on before being sent to sign in.
     pub intended_url: Option<String>,

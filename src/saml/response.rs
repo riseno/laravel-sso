@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use laravel::auth::social::Email;
 use laravel::http::Request;
-use laravel::model::{create, model};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel_rust_saml2_core::{
@@ -10,9 +9,8 @@ use laravel_rust_saml2_core::{
 };
 use serde_json::json;
 
-use crate::models::login;
+use crate::models::{login, replay};
 use crate::saml::{Saml, client, sp_entity_id};
-use crate::support::token;
 use crate::{Connection, Driver, Error, SsoUser};
 
 /// Where identity providers that aren't told otherwise put the user's email, name and groups,
@@ -37,22 +35,6 @@ const GROUPS: [&str; 4] = [
     "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
     "http://schemas.microsoft.com/ws/2008/06/identity/claims/role",
 ];
-
-/// A row of `sso_replays`: an assertion used for a sign-in, kept while it could still be accepted.
-#[cfg_attr(
-    feature = "organization",
-    laravel_organization::belongs_to_organization
-)]
-#[model(table = "sso_replays")]
-pub(crate) struct ReplayRow {
-    /// The SHA-256 of the connection's ID and the assertion's, as hex.
-    pub id: String,
-    #[default]
-    pub organization_id: i64,
-    pub connection_id: Uuid,
-    pub expires_at: Timestamp,
-    pub created_at: Timestamp,
-}
 
 /// The user the identity provider's response posted to the ACS signs in: checked against the
 /// sign-in this browser started, verified, and used once.
@@ -103,20 +85,13 @@ pub(crate) async fn user(
     let assertion = verify(&client, id, response, &login.payload.nonce, now)?;
     let user = signed_in(connection, saml, &assertion, login.intended_url)?;
 
-    // Only one sign-in claims the assertion, on any server...
-    let used = create!(ReplayRow {
-        id: token::hash(&format!("{id}:{}", assertion.assertion_id)),
-        connection_id: id,
-        expires_at: Timestamp::from_second(assertion.replay_cache_until)?,
-    })
-    .await;
-    match used {
-        Ok(_) => Ok(user),
-        Err(error) if laravel::db::is_unique_violation(&error) => {
-            Err(Error::Replayed { connection: id }.into())
-        }
-        Err(error) => Err(error),
-    }
+    replay::claim(
+        id,
+        &assertion.assertion_id,
+        Timestamp::from_second(assertion.replay_cache_until)?,
+    )
+    .await?;
+    Ok(user)
 }
 
 /// The response's assertion, verified as of `now`, in reply to the request `request_id`. The

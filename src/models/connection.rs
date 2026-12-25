@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::events::{
     ConnectionActivated, ConnectionCreated, ConnectionDisabled, LoginFailed, LoginSucceeded,
 };
-use crate::integrations::organization::organization;
+use crate::integrations::organization::{in_reach, organization};
 use crate::{Error, Oidc, Saml, SsoUser, oidc, saml};
 
 /// The protocol a connection signs people in with.
@@ -367,13 +367,16 @@ impl Connection {
 
     /// Checks that the identity provider can sign people in, as a "Test connection" button
     /// does: for OpenID Connect, its discovery document names the issuer and its endpoints are
-    /// safe to call, and it publishes a signing key. Each check fetches afresh, and one that
-    /// passes is kept as [`tested_at`](Self::tested_at).
+    /// safe to call, and it publishes a signing key, fetched afresh; for SAML, one of its
+    /// certificates hasn't expired, with a `tracing` warning when the last expires within 30
+    /// days. One that passes is kept as [`tested_at`](Self::tested_at).
     ///
     /// # Errors
     ///
-    /// [`Error::CheckFailed`] saying what's wrong, and the database's.
+    /// [`Error::CheckFailed`] saying what's wrong, [`Error::ConnectionNotFound`] for another
+    /// organization's, and the database's.
     pub async fn check(&mut self) -> laravel::Result<()> {
+        in_reach(self)?;
         let checked = match &self.settings {
             Settings::Oidc(settings) => oidc::check(settings).await?,
             Settings::Saml(settings) => saml::check(self.id, settings),
@@ -430,8 +433,10 @@ impl Connection {
     ///
     /// [`Error::InvalidState`] for a callback this browser's sign-in didn't start,
     /// [`Error::Denied`] when the user cancelled, [`Error::Provider`] when the identity provider
-    /// fails, and [`Error::InvalidToken`] for a token that fails verification. Each dispatches
-    /// [`LoginFailed`].
+    /// fails, [`Error::InvalidToken`] for an ID token that fails verification,
+    /// [`Error::InvalidResponse`] for a SAML response that does, [`Error::Replayed`] for a SAML
+    /// assertion used before, and [`Error::MissingClaim`] when the identity provider doesn't say
+    /// who the user is. Each dispatches [`LoginFailed`].
     pub async fn user(&self, request: &Request) -> laravel::Result<SsoUser> {
         let signed_in = match &self.settings {
             Settings::Oidc(settings) => oidc::user(self, settings, request).await,
@@ -478,7 +483,8 @@ pub struct PendingRedirect<'a> {
 
 impl PendingRedirect<'_> {
     /// Adds parameters to the identity provider's sign-in URL, such as OpenID Connect's
-    /// `login_hint`, `prompt` or `domain_hint`.
+    /// `login_hint`, `prompt` or `domain_hint`. A SAML redirect has them after its signature,
+    /// which doesn't cover them.
     ///
     /// # Panics
     ///

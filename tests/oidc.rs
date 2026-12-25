@@ -7,20 +7,11 @@ mod common;
 
 use common::*;
 use laravel::event;
-use laravel::testing::TestResponse;
 use laravel::time::Timestamp;
 use laravel_sso::ClientAuth;
 use laravel_sso::events::{LoginFailed, LoginSucceeded};
 use laravel_sso::prelude::*;
 use serde_json::{Value, json};
-
-/// Asserts the response refused the sign-in with the package's error `code`, its hint naming
-/// `reason`.
-#[track_caller]
-fn refused(response: &TestResponse, code: &str, reason: &str) {
-    response
-        .assert_error_where(|error: &Error| error.code() == code && error.hint().contains(reason));
-}
 
 /// A change to what the identity provider signs.
 type Change<'a> = dyn Fn(&Idp) + 'a;

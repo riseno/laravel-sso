@@ -191,3 +191,40 @@ async fn a_user_of_another_organization_s_connection_isn_t_linked_here() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_saml_sign_in_links_and_finds_its_user_as_openid_connect_does() {
+    let cluster = identity_cluster().await;
+    let idp = SamlIdp::new();
+    let connection = cluster.saml_connection(idp.saml()).await;
+    let sso = cluster.saml_sso_user(&connection, &idp).await;
+    let dana = cluster.app().scope(async || user("Dana").await).await;
+    cluster
+        .on(0, async || Identity::link(&sso, &dana).await)
+        .await
+        .unwrap();
+
+    cluster.travel_to("2027-01-04T09:01:00Z");
+    let again = cluster.saml_sso_user(&connection, &idp).await;
+    let (found, identities) = cluster
+        .on(0, async || {
+            let found = Identity::linked(&again, User::query()).await?;
+            Ok((found, dana.sso_identities().await?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.map(|user| user.id), Some(dana.id));
+    let [identity] = identities.as_slice() else {
+        panic!("{identities:?}")
+    };
+    assert_eq!(identity.subject, "admin@acme.test");
+    assert_eq!(identity.email.as_deref(), Some("dana@acme.test"));
+    assert_eq!(
+        identity.claims.as_ref().unwrap()["attributes"]["displayName"],
+        json!(["Dana Scully"])
+    );
+    assert_eq!(
+        identity.last_login_at,
+        Some("2027-01-04T09:01:00Z".parse().unwrap())
+    );
+}

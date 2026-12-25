@@ -2,7 +2,8 @@
 //! BYPASSRLS: sign-ins go through the policies, which keep one organization's connections and
 //! sign-ins from another's where the guard is off, and an export and a purge work through them.
 //! Each request runs in a transaction there, which a handler's error rolls back, the sign-in it
-//! claimed with it. Elsewhere `rls::enable` does nothing, and there's nothing to prove.
+//! claimed with it, and which a replayed SAML assertion's refusal doesn't abort. Elsewhere
+//! `rls::enable` does nothing, and there's nothing to prove.
 
 #![cfg(feature = "organization")]
 
@@ -10,6 +11,7 @@ mod common;
 
 use common::*;
 use laravel::db;
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
 use laravel::storage;
 use laravel::str::Uuid;
@@ -26,7 +28,8 @@ fn postgres() -> bool {
 }
 
 /// One server, with row-level security on the package's tables and the sign-in routes, and
-/// `/sso/{connection}/answered`, whose handler answers a refusal with a redirect.
+/// `/sso/{connection}/answered`, whose handler answers a refusal with a redirect, by GET or, for
+/// SAML, by POST outside CSRF protection.
 async fn secured() -> Cluster {
     cluster_with(1, |url, _| {
         organization_application(url, OrganizationServiceProvider::new().row_level_security())
@@ -37,6 +40,9 @@ async fn secured() -> Cluster {
                         .middleware(IdentifyOrganization::guests())
                         .group(|route| {
                             route.get("/sso/{connection}/answered", answered);
+                            route
+                                .post("/sso/{connection}/answered", answered)
+                                .without_middleware::<PreventRequestForgery>();
                         });
                 });
             })
@@ -178,4 +184,38 @@ async fn a_refused_callback_rolls_back_unless_its_handler_answers_it() {
     answered.assert_redirect_contains("/login?error=sso.denied");
     let again = cluster.get(0, &callback).with_cookies_from(&redirect).await;
     again.assert_redirect_contains("/login?error=sso.invalid_state");
+}
+
+/// The insert that refuses a replayed SAML assertion fails in a savepoint, which a failed
+/// statement would otherwise abort the request's transaction with on PostgreSQL: a handler that
+/// answers the refusal commits, so its sign-in is used up.
+#[tokio::test]
+async fn a_replayed_assertion_is_refused_inside_the_request_s_transaction() {
+    if !postgres() {
+        return;
+    }
+    let cluster = secured().await;
+    let idp = SamlIdp::new();
+    let connection = cluster.saml_connection(idp.saml()).await;
+    let answer = |redirect: &TestResponse| {
+        let mut answer = idp.answer(redirect, |assertion| {
+            assertion.id = "_assertion-once".to_owned();
+        });
+        answer.acs = answer.acs.replace("/callback", "/answered");
+        answer
+    };
+
+    let redirect = cluster.redirect(&connection, None).await;
+    let signed_in = cluster.post_answer(&answer(&redirect), &redirect).await;
+    assert_eq!(signed_in.header("location"), Some("/"));
+    let again = cluster.redirect(&connection, None).await;
+    let replayed = answer(&again);
+    cluster
+        .post_answer(&replayed, &again)
+        .await
+        .assert_redirect_contains("/login?error=sso.replayed");
+    cluster
+        .post_answer(&replayed, &again)
+        .await
+        .assert_redirect_contains("/login?error=sso.invalid_state");
 }

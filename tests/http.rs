@@ -266,15 +266,6 @@ async fn each_tenant_signs_in_at_its_own_host_and_no_other() {
 }
 
 fn posted_routes(route: &mut Router) {
-    #[cfg(feature = "organization")]
-    route
-        .middleware(laravel_organization::IdentifyOrganization::guests())
-        .group(posted_route);
-    #[cfg(not(feature = "organization"))]
-    posted_route(route);
-}
-
-fn posted_route(route: &mut Router) {
     route.post("/sso/{connection}/callback", posted);
 }
 
@@ -288,7 +279,7 @@ async fn posted(Params(id): Params<Uuid>, request: Request) -> laravel::Result<S
 async fn a_callback_posted_across_sites_needs_its_path_exempted_from_csrf() {
     let cluster = cluster_with(2, |url, i| {
         let app = application(url, SsoServiceProvider::new()).with_routing(|routing, _| {
-            routing.web(posted_routes);
+            routing.web(|route| guests(route, posted_routes));
         });
         if i == 0 {
             return app;
@@ -307,10 +298,8 @@ async fn a_callback_posted_across_sites_needs_its_path_exempted_from_csrf() {
     let redirect = cluster.redirect(&connection, None).await;
     let callback = idp.approve(&redirect);
     let post = |i: usize| {
-        let request = cluster.apps[i].post(callback.clone());
-        #[cfg(feature = "organization")]
-        let request = request.header("x-organization", "acme");
-        request
+        cluster
+            .post(i, &callback)
             .header("sec-fetch-site", "cross-site")
             .with_cookies_from(&redirect)
     };

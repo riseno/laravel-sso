@@ -13,12 +13,11 @@ use laravel::event;
 use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel_rust_saml2_core::{
-    DEFAULT_MAX_INFLATED_BYTES, DEFAULT_MAX_PAYLOAD_BYTES, NAMEID_PERSISTENT, NAMEID_TRANSIENT,
-    NAMEID_UNSPECIFIED, SignatureAlgorithm, X509Certificate, parse_and_verify_redirect_query,
+    NAMEID_PERSISTENT, NAMEID_TRANSIENT, NAMEID_UNSPECIFIED, SignatureAlgorithm, X509Certificate,
 };
+use laravel_sso::Driver;
 use laravel_sso::events::{LoginFailed, LoginSucceeded};
 use laravel_sso::prelude::*;
-use laravel_sso::{Driver, Settings};
 use serde_json::{Value, json};
 
 fn attributes(pairs: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
@@ -31,13 +30,6 @@ fn attributes(pairs: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
             )
         })
         .collect()
-}
-
-fn saml(connection: &Connection) -> &Saml {
-    match &connection.settings {
-        Settings::Saml(saml) => saml,
-        settings => panic!("not SAML: {settings:?}"),
-    }
 }
 
 #[tokio::test]
@@ -421,19 +413,7 @@ async fn requests_are_signed_with_a_key_the_connection_makes_and_keeps_secret() 
     assert!(!settings.contains("PRIVATE KEY"), "{settings}");
     assert!(settings.contains("[redacted]"));
 
-    let verify = |redirect: &TestResponse| {
-        let location = redirect.header("location").unwrap();
-        let (_, raw_query) = location.split_once('?').unwrap();
-        parse_and_verify_redirect_query(
-            raw_query,
-            "SAMLRequest",
-            true,
-            &[X509Certificate::from_pem_or_base64(&certificate).unwrap()],
-            &SignatureAlgorithm::default_allowed(),
-            DEFAULT_MAX_PAYLOAD_BYTES,
-            DEFAULT_MAX_INFLATED_BYTES,
-        )
-    };
+    let verify = |redirect: &TestResponse| signed_by(redirect, &certificate);
     let redirect = cluster.redirect(&connection, None).await;
     let signed = verify(&redirect).expect("a request signed with the connection's key");
     assert_eq!(

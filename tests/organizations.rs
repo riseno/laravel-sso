@@ -23,7 +23,7 @@ use laravel_organization::{
     Organization, OrganizationServiceProvider, without_organization_scope,
 };
 use laravel_sso::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 laravel::db::migrations!(fn member_migrations = "tests/member-migrations");
 
@@ -183,6 +183,17 @@ async fn a_connection_held_from_before_signs_no_one_in_elsewhere() {
         .assert_not_found()
         .assert_cookie_missing("laravel_sso")
         .assert_error_where(|error: &Error| error.code() == "sso.connection_not_found");
+    let mut checked = acmes.clone();
+    let check = cluster
+        .app()
+        .scope(async || globex.execute(async || checked.check().await).await)
+        .await;
+    assert_eq!(
+        error(check),
+        Error::ConnectionNotFound {
+            connection: acmes.id
+        }
+    );
 
     // Acme's own sign-in, finished through Globex's request...
     let redirect = cluster.redirect(&acmes, None).await;
@@ -392,27 +403,36 @@ fn member_routes(route: &mut Router) {
         });
 }
 
-/// reqit's member sign-in: the member with the verified email in this organization, or a new one,
-/// signed in with `MemberAuth`.
+impl HasSsoIdentities for Member {}
+
+/// reqit's member sign-in: the member linked to who signed in, or else the one with the verified
+/// email in this organization, or a new one, linked; then signed in with `MemberAuth`.
 async fn member_callback(
     Params(id): Params<Uuid>,
     auth: MemberAuth<Member>,
     request: Request,
 ) -> laravel::Result<Redirect> {
     let user = Connection::find_active(id).await?.user(&request).await?;
-    let email = user.verified_email().expect("a verified email").to_owned();
-    let member = match Member::scoped()
-        .filter(Member::email.eq(email.as_str()))
-        .first()
-        .await?
-    {
+    let member = match Identity::linked(&user, Member::scoped()).await? {
         Some(member) => member,
         None => {
-            create!(Member {
-                email,
-                password: laravel::str::random(32),
-            })
-            .await?
+            let email = user.verified_email().expect("a verified email").to_owned();
+            let found = Member::scoped()
+                .filter(Member::email.eq(email.as_str()))
+                .first()
+                .await?;
+            let member = match found {
+                Some(member) => member,
+                None => {
+                    create!(Member {
+                        email,
+                        password: laravel::str::random(32),
+                    })
+                    .await?
+                }
+            };
+            Identity::link(&user, &member).await?;
+            member
         }
     };
     auth.login(&member)?;
@@ -461,16 +481,25 @@ async fn member_auth_signs_the_member_in_after_single_sign_on() {
         .await
         .assert_forbidden();
 
-    // ...and the next sign-in finds the same member.
+    // ...and the next sign-in finds the same member by their link, whatever their email is now.
+    idp.claims(json!({ "email": "dana.scully@acme.test" }));
     let again = sign_in().await;
     cluster
         .get(0, "/home")
         .with_cookies_from(&again)
         .await
         .assert_see(&greeting);
-    let members = cluster
-        .on(0, async || Member::scoped().count().await)
+    let (members, links) = cluster
+        .on(0, async || {
+            let member = Member::scoped().first().await?.expect("a member");
+            Ok((
+                Member::scoped().count().await?,
+                member.sso_identities().await?,
+            ))
+        })
         .await
         .unwrap();
     assert_eq!(members, 1);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].email.as_deref(), Some("dana.scully@acme.test"));
 }

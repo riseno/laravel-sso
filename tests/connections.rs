@@ -204,3 +204,53 @@ async fn deleting_a_connection_deletes_its_sign_ins_assertions_and_links() {
         }
     );
 }
+
+/// An edit form's SAML settings, made afresh, keep the key the connection signs requests with, as
+/// the identity provider has its certificate, and a new entity ID voids the sign-ins under way.
+#[tokio::test]
+async fn a_saml_update_keeps_the_signing_key_and_voids_sign_ins_at_the_old_entity_id() {
+    let cluster = saml_cluster().await;
+    let idp = SamlIdp::new();
+    let mut connection = cluster
+        .saml_connection(idp.saml().sign_requests(true))
+        .await;
+    let certificate = saml(&connection)
+        .sp_certificate
+        .clone()
+        .expect("a certificate");
+    let under_way = cluster.redirect(&connection, None).await;
+
+    let edited = idp.saml().sign_requests(true).groups_attribute("memberOf");
+    cluster
+        .on(0, async || connection.update(edited).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        saml(&connection).sp_certificate.as_ref(),
+        Some(&certificate)
+    );
+    assert_eq!(
+        saml(&connection).groups_attribute.as_deref(),
+        Some("memberOf")
+    );
+    let redirect = cluster.redirect(&connection, None).await;
+    signed_by(&redirect, &certificate).expect("signed with the same key");
+    cluster
+        .post_answer(&idp.approve(&redirect), &redirect)
+        .await
+        .assert_ok();
+
+    let mut moved = idp.clone();
+    moved.entity_id = "https://idp.example.test/moved".to_owned();
+    cluster
+        .on(0, async || connection.update(moved.saml()).await)
+        .await
+        .unwrap();
+    refused(
+        &cluster
+            .post_answer(&idp.approve(&under_way), &under_way)
+            .await,
+        "sso.invalid_state",
+        "identity provider changed",
+    );
+}

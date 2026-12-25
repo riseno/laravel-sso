@@ -167,3 +167,38 @@ async fn the_commands_are_scheduled() {
         );
     }
 }
+
+#[tokio::test]
+async fn sso_check_checks_saml_and_openid_connect_connections_alike() {
+    let cluster = saml_cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let oidc = cluster.connection(&idp).await;
+    let saml = cluster.saml_connection(SamlIdp::new().saml()).await;
+    let expired = cluster
+        .saml_connection(SamlIdp::valid_until(2027, 1, 1).saml())
+        .await;
+
+    cluster
+        .app()
+        .command("sso:check")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(&format!(
+            "Acme SAML: Connection {} failed its check: its signing certificate expired on 2027-01-01",
+            expired.id
+        ))
+        .assert_error_output_contains("Connections checked: 3. Failed: 1.");
+    let tested = cluster
+        .on(0, async || {
+            let mut tested = Vec::new();
+            for connection in [&oidc, &saml, &expired] {
+                tested.push(Connection::find_or_fail(connection.id).await?.tested_at);
+            }
+            Ok(tested)
+        })
+        .await
+        .unwrap();
+    let now = Some(NOW.parse().unwrap());
+    assert_eq!(tested, [now, now, None]);
+}
