@@ -48,6 +48,7 @@ async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result
 - [Commands](#commands)
 - [When a call is refused](#when-a-call-is-refused)
 - [Organizations](#organizations)
+- [Many servers](#many-servers)
 - [Identity providers in development](#identity-providers-in-development)
 - [Not supported yet](#not-supported-yet)
 - [Testing the crate](#testing-the-crate)
@@ -181,7 +182,26 @@ A refusal is a `laravel_sso::Error` inside the `laravel::Error` the call returns
 { "message": "The sign-in has expired. Please try again.", "code": "sso.invalid_state" }
 ```
 
-With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed and what to do; `error.hint()` gives it too, and `LoginFailed` is dispatched with the code. A page never shows it.
+With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed and what to do; `error.hint()` gives it too, and `LoginFailed` is dispatched with the code. A page never shows it, in debug mode either.
+
+A sign-in page usually answers a refusal itself, sending the visitor back to try again:
+
+```rust,no_run
+# use laravel::prelude::*;
+# use laravel::str::Uuid;
+# use laravel_sso::prelude::*;
+async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    match Connection::find_active(id).await?.user(&request).await {
+        Ok(user) => Ok(user.redirect_intended("/dashboard")), // once you've signed them in
+        Err(error) => match Error::from_laravel(&error) {
+            Some(refused) => Ok(Redirect::to(format!("/login?sso={}", refused.code()))),
+            None => Err(error),
+        },
+    }
+}
+```
+
+With laravel-organization's `row_level_security()`, answer it so: each request runs in a transaction there, which a handler's error rolls back, and with it the callback's use of its sign-in and whatever `LoginFailed`'s listeners wrote. A response, whatever its status, commits.
 
 | Error | Status | Code |
 | --- | --- | --- |
@@ -201,7 +221,36 @@ With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed a
 
 ## Organizations
 
-With the `organization` feature, connections belong to the current laravel-organization organization: one organization can't see, use or finish a sign-in at another's. The callback URL is on the host the request came to, so each tenant's domain gets its own; trust your hosts with the framework's `TrustHosts`. With a database for each organization, add `laravel_sso::migrations()` to theirs.
+With the `organization` feature, each laravel-organization organization has connections of its own. The sign-in routes come before anyone signs in, so they take `IdentifyOrganization::guests()`, which finds the organization by its domain, subdomain, path or header:
+
+```rust,no_run
+# use laravel::prelude::*;
+# use laravel::str::Uuid;
+# use laravel_sso::prelude::*;
+# #[cfg(feature = "organization")]
+pub fn routes(route: &mut Router) {
+    route.middleware(laravel_organization::IdentifyOrganization::guests()).group(|route| {
+        route.get("/sso/{connection}/redirect", redirect);
+        route.get("/sso/{connection}/callback", callback);
+    });
+}
+# async fn redirect(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> { Connection::find_active(id).await?.redirect(&request).await }
+# async fn callback() {}
+```
+
+- **Connections live in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization`, or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is read or written without one.
+- **Another organization's connection is out of reach.** `find` doesn't find it, and held from before, as one read in another organization or kept by the application, it's `ConnectionNotFound` to `activate`, `disable`, `redirect` and `user`. A sign-in started at Acme doesn't finish at Globex, at either's callback.
+- **Each tenant's host gets its own callback:** its URL is on the host the sign-in started at, as `https://acme.example.com/sso/{connection}/callback`, so register that one at the identity provider. The framework's `TrustHosts` refuses a host the application isn't served at, which would otherwise name the URL: it trusts `APP_URL`'s host and its subdomains, so add custom domains with `middleware.trust_hosts([..])`. Behind a load balancer, `trust_proxies` it, or its `X-Forwarded-Host` and `X-Forwarded-Proto` are dropped.
+- **Members sign in with laravel-organization's `MemberAuth`** once the identity provider says who they are: find the member, by their link or their verified email in the organization's own domains, or make them, then `auth.login(&member)?`. The session is bound to the organization, so it's refused at another's member routes.
+- **Row-level security** on PostgreSQL: the tables are scoped models', so turn it on for them in a migration of yours, as `laravel_sso::TABLES` shows, and put `row_level_security()` on laravel-organization's provider. Answer a refused sign-in with a response, as [When a call is refused](#when-a-call-is-refused) shows.
+- **A database for each organization:** add `laravel_sso::migrations()` to `DatabasePerOrganization`'s, and each organization's connections and sign-ins are in its own database. The provider makes the tables in the central database too, where they stay empty.
+- **Exports and purges** need nothing of yours: `acme.export()` has Acme's rows of the package's tables, the settings that aren't secret among them, and not the client secrets or what a sign-in under way is checked against; `acme.purge()` deletes them.
+
+## Many servers
+
+- **A sign-in is kept in the database,** not in a server's memory or the session, so one started at one server finishes at another, and the same callback sent to several at once signs in once: the first to delete its row has it, and the rest are `InvalidState`. The browser's cookie is encrypted with `APP_KEY`, the same on every server.
+- **Discovery documents and signing keys are cached** in the default cache store for an hour, and a token naming a key the cache hasn't seen fetches the keys again at most once a minute. With a store the servers share, as `database` or `redis`, they fetch once between them; with each one's own `memory` store, each server fetches its own.
+- **`tests/distributed.rs`** races these on two and three servers, on SQLite, PostgreSQL 16 (as a role without `BYPASSRLS`) and MySQL 8.4, as CI does.
 
 ## Identity providers in development
 

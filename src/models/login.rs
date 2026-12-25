@@ -14,7 +14,7 @@ use laravel::str::Uuid;
 use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
-use crate::integrations::organization::organization;
+use crate::integrations::organization::in_reach;
 use crate::support::token;
 use crate::{Connection, Error};
 
@@ -74,7 +74,7 @@ pub(crate) async fn begin(
     request: &Request,
     payload: Payload,
 ) -> laravel::Result<(String, Cookie)> {
-    organization()?;
+    in_reach(connection)?;
     let browser = request
         .cookie(BROWSER_COOKIE)
         .filter(|value| value.len() == 43 && value.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -112,6 +112,7 @@ pub(crate) async fn claim(
     request: &Request,
     state: Option<&str>,
 ) -> laravel::Result<Login> {
+    in_reach(connection)?;
     let refuse = |reason| Error::InvalidState {
         connection: connection.id,
         reason,
