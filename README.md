@@ -1,0 +1,165 @@
+# laravel-sso
+
+Single sign-on for [Laravel Rust](https://github.com/laravel/rust-framework), set up by each tenant at runtime: an organization's admin adds their identity provider, the package checks it, and their people sign in through it. OpenID Connect with discovery, ID tokens verified against the issuer's signing keys, a nonce, PKCE and a state bound to the browser, for Okta, Entra ID, Google Workspace, Keycloak, ZITADEL, Auth0 or any other provider. With the `organization` feature, each laravel-organization organization has connections of its own.
+
+> **0.1 in progress.** OpenID Connect works today; the SAML 2.0 service provider, linked identities and the `sso:prune` and `sso:check` commands come next. Nothing is on crates.io yet.
+
+## At a glance
+
+```rust,no_run
+# use laravel::prelude::*;
+# use laravel::str::Uuid;
+# use laravel_sso::prelude::*;
+# async fn example(providers: &mut laravel::foundation::Providers, client_secret: String) -> laravel::Result<()> {
+// Setup: src/app.rs
+providers.add(SsoServiceProvider::new());           // the sso_* tables, JSON errors
+
+// An organization's admin adds their identity provider, at runtime
+let mut connection = Connection::create(
+    "Okta",
+    Oidc::new("https://acme.okta.com", "0oa1b2c3d4", client_secret),
+)
+.await?;
+connection.check().await?;                          // discovery and signing keys, fetched now
+connection.activate().await?;
+# Ok(()) }
+
+// GET /sso/{connection}/redirect: off to the identity provider
+async fn redirect(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    Connection::find_active(id).await?.redirect(&request).await
+}
+
+// GET /sso/{connection}/callback: back, verified
+async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    let user = Connection::find_active(id).await?.user(&request).await?;
+    // user.id, user.verified_email(), user.groups: sign them in your way
+    Ok(user.redirect_intended("/dashboard"))
+}
+```
+
+## Contents
+
+- [Install](#install)
+- [Add a connection](#add-a-connection)
+- [Sign people in](#sign-people-in)
+- [What's checked](#whats-checked)
+- [Events](#events)
+- [When a call is refused](#when-a-call-is-refused)
+- [Organizations](#organizations)
+- [Identity providers in development](#identity-providers-in-development)
+- [Not supported yet](#not-supported-yet)
+- [Testing the crate](#testing-the-crate)
+
+## Install
+
+```toml
+[dependencies]
+laravel-sso = { git = "https://github.com/riseno/laravel-sso" }
+# laravel-sso = { git = "https://github.com/riseno/laravel-sso", features = ["organization"] }   # laravel-organization 0.5
+```
+
+laravel-sso is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5. It needs Rust 1.99 or newer.
+
+```rust,no_run
+# use laravel::Application;
+// src/app.rs
+Application::configure().with_providers(|providers| {
+    providers.add(laravel_sso::SsoServiceProvider::new());
+});
+```
+
+Then `cargo run -- migrate`: the package keeps four tables, `sso_connections`, `sso_logins`, `sso_replays` and `sso_identities`, on SQLite, PostgreSQL or MySQL.
+
+## Add a connection
+
+A connection is one identity provider for one organization. Register the application at the identity provider with the redirect URI `https://{your host}/sso/{connection}/callback`, then save what it gives you:
+
+```rust,no_run
+# use laravel_sso::prelude::*;
+# use laravel_sso::ClientAuth;
+# async fn example(client_secret: String) -> laravel::Result<()> {
+let mut connection = Connection::create(
+    "Entra ID",
+    Oidc::new("https://login.microsoftonline.com/{tenant}/v2.0", "app-id", client_secret)
+        .scopes(["offline_access"])                 // beside openid, email and profile
+        .groups_claim("groups")                     // where the user's groups are
+        .client_auth(ClientAuth::ClientSecretPost), // Basic by default
+)
+.await?;
+connection.check().await?;                          // Error::CheckFailed says what's wrong
+connection.activate().await?;                       // a draft until then
+# Ok(()) }
+```
+
+The client secret is encrypted with the application's key, and never serialized. The issuer must be the one the provider's discovery document names, exactly.
+
+## Sign people in
+
+`redirect` sends the browser to the identity provider, and `user` takes it back, refusing anything it can't verify. Extra sign-in parameters go on the redirect, such as `connection.redirect(&request).with([("prompt", "login")])`. `SsoUser` has the subject `id`, `name`, `email`, `verified_email()`, `groups`, the provider's `token`, every claim in `raw`, and the page the guest was on, if it's on this site, for `redirect_intended`. An Inertia visit gets a `409` with `X-Inertia-Location`, so the browser leaves the single-page app.
+
+## What's checked
+
+- The callback's `state` works once, for 10 minutes, at its connection, in the browser that started it (a cookie of its own), so a link made in another browser can't sign someone in.
+- PKCE (S256), and the ID token's nonce, compared in constant time.
+- The ID token's signature against the issuer's published keys: RS256, RS384, RS512, PS256, PS384, PS512, ES256 and ES384. `none`, HMAC and `crit` are refused. A key the cache hasn't seen is fetched once a minute at most.
+- Its issuer, audience, authorized party, expiry, issue time and not-before, with 60 seconds of clock leeway, and its subject.
+- RFC 9207's `iss` in the callback, so another identity provider's answer can't pass for this one's.
+- Every address a tenant types, before it's fetched: https, no user or password, and nothing on a private network, checked again as the host resolves. No redirects, 10 seconds and 1 MiB at most.
+- The page to go back to is on this site, compared parsed, not as a prefix.
+
+## Events
+
+`ConnectionCreated`, `ConnectionActivated`, `ConnectionDisabled`, `LoginSucceeded` and `LoginFailed`, in `laravel_sso::events`. Each carries IDs and codes only, never a token or a claim, and may be queued.
+
+## When a call is refused
+
+A refusal is a `laravel_sso::Error` inside the `laravel::Error` the call returns, so a handler that returns it with `?` answers its status, and `Error::from_laravel` gets it back to match on. To a JSON request, `SsoServiceProvider` renders it with a short message and a code:
+
+```json
+{ "message": "The sign-in has expired. Please try again.", "code": "sso.invalid_state" }
+```
+
+With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed and what to do; `error.hint()` gives it too, and `LoginFailed` is dispatched with the code. A page never shows it.
+
+| Error | Status | Code |
+| --- | --- | --- |
+| `ConnectionNotFound` | 404 | `sso.connection_not_found` |
+| `WrongDriver` | 404 | `sso.wrong_driver` |
+| `InvalidSettings` | 422 | `sso.invalid_settings` |
+| `UnsafeUrl` | 422 | `sso.unsafe_url` |
+| `CheckFailed` | 422 | `sso.check_failed` |
+| `Denied` | 403 | `sso.denied` |
+| `InvalidState` | 403 | `sso.invalid_state` |
+| `InvalidToken` | 403 | `sso.invalid_token` |
+| `InvalidResponse` | 403 | `sso.invalid_response` |
+| `Replayed` | 403 | `sso.replayed` |
+| `MissingClaim` | 403 | `sso.missing_claim` |
+| `IdentityTaken` | 409 | `sso.identity_taken` |
+| `Provider` | 502 | `sso.provider` |
+
+## Organizations
+
+With the `organization` feature, connections belong to the current laravel-organization organization: one organization can't see, use or finish a sign-in at another's. The callback URL is on the host the request came to, so each tenant's domain gets its own; trust your hosts with the framework's `TrustHosts`. With a database for each organization, add `laravel_sso::migrations()` to theirs.
+
+## Identity providers in development
+
+`SsoServiceProvider::new().allow_local_idps(cfg!(debug_assertions))` lets an identity provider be on `localhost`, a private network or plain http, as Keycloak in Docker is. Keep it off in production.
+
+## Not supported yet
+
+- SAML 2.0 (next, on laravel-rust-saml2-core).
+- Linking a provider's user to your own (`sso_identities`), and updating or deleting a connection.
+- `sso:prune` and `sso:check`.
+- Front-channel and back-channel logout, and SCIM provisioning.
+
+## Testing the crate
+
+`cargo test --all-features` runs everything on SQLite. With `TEST_DATABASE_URL` set to a PostgreSQL or MySQL server and the driver's feature, as CI does, each test makes a database of its own there:
+
+```sh
+TEST_DATABASE_URL=postgres://sso:password@127.0.0.1:5432/sso cargo test --features laravel/database-postgres --lib --tests
+```
+
+## License
+
+MIT

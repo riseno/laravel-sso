@@ -1,0 +1,5 @@
+/target
+.env
+*.sqlite*
+# The SAML vectors are signed with keys made for the tests, never committed.
+/tests/fixtures/saml/*-key.pem

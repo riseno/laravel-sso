@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_evil-response" Version="2.0" IssueInstant="2027-01-04T09:00:00Z" Destination="https://acme.example.test/saml/acs" InResponseTo="_req-1">
+  <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+  <samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response-1" Version="2.0" IssueInstant="2027-01-04T09:00:00Z" Destination="https://acme.example.test/saml/acs" InResponseTo="_req-1">
+  <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+  
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  <saml:Assertion ID="_assertion-1" Version="2.0" IssueInstant="2027-01-04T09:00:00Z">
+    <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+    
+    <saml:Subject>
+      <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">admin@acme.test</saml:NameID>
+      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <saml:SubjectConfirmationData InResponseTo="_req-1" NotOnOrAfter="2027-01-04T09:05:00Z" Recipient="https://acme.example.test/saml/acs"/>
+      </saml:SubjectConfirmation>
+    </saml:Subject>
+    <saml:Conditions NotBefore="2027-01-04T08:59:00Z" NotOnOrAfter="2027-01-04T09:05:00Z">
+      <saml:AudienceRestriction><saml:Audience>https://acme.example.test/saml/metadata</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+    <saml:AuthnStatement AuthnInstant="2027-01-04T09:00:00Z" SessionIndex="_session-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>
+    <saml:AttributeStatement>
+      <saml:Attribute Name="email"><saml:AttributeValue>admin@acme.test</saml:AttributeValue></saml:Attribute>
+      <saml:Attribute Name="groups"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>
+    </saml:AttributeStatement>
+  </saml:Assertion>
+</samlp:Response><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_response-1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>VC+h64yycvXBw/Hcb+ie0I4C4Zsg0hrNb3sCXyUSjAw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>HJJ3uym6/LurjcwELJ9AXAxdIfwfGnFWaQCgeb4Eytg8kUsR51bYCk37Ajf41ATO
++8ZputR5AvcW+kjoxbMtw2iQG3KEfFOMlo98CbXGtKJhhTyyteBT0Nd8QJ6a0Ckw
+KIBhQM2QwvDp/OIFvLQFWRlffGDreeTr03l982oJyfCx4WUbSoxDiZoe+HjdBtw3
+fH7l7/0TgkHsRJ1CYSXvVJAsn6Po985o1eu89TBqGRqZRcsZFCFYnc4X3SwhZ4FL
+LRAqDuapiMgw3jpx2A1CMH9yOl2Uk/ULyRJBs0ccduiWLDR9hVOnmY5L6cu/h6CK
+CrxJBGtBItnaZtXUQiPHbQ==</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIIDPzCCAiegAwIBAgIUcwGgt7bDO2gFICROHAZlLTrwfYgwDQYJKoZIhvcNAQEL
+BQAwLjEsMCoGA1UEAwwjbGFyYXZlbC1zc28gdmVjdG9ycyBpZHAgKHRlc3Qgb25s
+eSkwIBcNMjYxMjI1MDIxNjU1WhgPMjEyNjEyMDEwMjE2NTVaMC4xLDAqBgNVBAMM
+I2xhcmF2ZWwtc3NvIHZlY3RvcnMgaWRwICh0ZXN0IG9ubHkpMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuZyhHwid9kgPUoo/rSnH4oIE2v9IA8Lwzz4K
+K93YbHc5se51/bQLIuJ11zsl29+1IP5MP41MEuCk5dBYorx+Irvcc3UuWwmisBUh
+Kp22olFVEjBvkG4D9m5nczCobZmPspyyOBqxiyVtVu4XbMv4qRiwLFYctwY24ceF
+p7P0aPAlz2JYaILk9Va63qdXGTIIfDOGw6wNn+l2ufnhkEerg2BNz2IvZMJvNVxU
+KueJBqXsihRWRX1JWbAJkm5oIDF9HYBCH2anWtxyzkG+t4u8JmdQJxTo1s3QqHv/
+/y+UsZVkrRMg1G20JgbQ42xf1JynloZZmvK5vgbeXbveLuKViQIDAQABo1MwUTAd
+BgNVHQ4EFgQUJN1wM69AVUXCvAaFMFUhUlKklwUwHwYDVR0jBBgwFoAUJN1wM69A
+VUXCvAaFMFUhUlKklwUwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC
+AQEASSlj4h3rxUXYOuoJ9hIR5MsEsfwGkaO1feIHXGDx/rND3eeEYXH/HCk9P3qr
+mDYfU29weJL/aMPGTLOmmPQASaz2BbwyzScq8PRcxsJ2DrZxK4+f0X5EcTsBbmHE
+ryqR6WZu+tU/TV9Ed/4Xt9sVd6ju83G75xrQUD8GQU6hWrOb9Ko3MBurue5khAeH
+QVwtNapPIS43N9q37QcIDFTeKMcPAQbD2KFC94q0JCDH0GAFRVEIY2XnEgETh1D2
+DYKIt0M+k/u+8Q7MfuWcF0S73IcUgH+SrNMVtXWJzL/rDMiRXrGB4BrZhqYMPQSu
+3cPRlXCn1bVpYeo55OPWXoCOzw==
+</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  <saml:Assertion ID="_evil-assertion" Version="2.0" IssueInstant="2027-01-04T09:00:00Z">
+    <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+    
+    <saml:Subject>
+      <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">evil@attacker.test</saml:NameID>
+      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <saml:SubjectConfirmationData InResponseTo="_req-1" NotOnOrAfter="2027-01-04T09:05:00Z" Recipient="https://acme.example.test/saml/acs"/>
+      </saml:SubjectConfirmation>
+    </saml:Subject>
+    <saml:Conditions NotBefore="2027-01-04T08:59:00Z" NotOnOrAfter="2027-01-04T09:05:00Z">
+      <saml:AudienceRestriction><saml:Audience>https://acme.example.test/saml/metadata</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+    <saml:AuthnStatement AuthnInstant="2027-01-04T09:00:00Z" SessionIndex="_session-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>
+    <saml:AttributeStatement>
+      <saml:Attribute Name="email"><saml:AttributeValue>evil@attacker.test</saml:AttributeValue></saml:Attribute>
+      <saml:Attribute Name="groups"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>
+    </saml:AttributeStatement>
+  </saml:Assertion>
+</samlp:Response>

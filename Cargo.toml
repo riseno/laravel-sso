@@ -1,0 +1,42 @@
+[package]
+name = "laravel-sso"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Single sign-on for Laravel Rust, set up by each tenant at runtime: OpenID Connect with discovery, JWKS-verified ID tokens, nonce, PKCE and state, and a SAML 2.0 service provider, for laravel-organization's organizations or any app."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-sso"
+homepage = "https://packages.atomesh.io/packages/laravel-sso"
+keywords = ["laravel", "sso", "oidc", "saml", "multi-tenant"]
+categories = ["web-programming", "authentication"]
+exclude = [".env", "*.sqlite*"]
+# Nothing goes to crates.io before the first-release recipe's release step.
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["organization", "laravel/database-sqlite"]
+
+[features]
+default = []
+# Each laravel-organization `Organization` sets up its own identity providers, in its database or
+# behind its guard and row-level security.
+organization = ["dep:laravel-organization"]
+
+[dependencies]
+# The framework's TLS stack already builds it: ID token signatures, SHA-256 and random tokens.
+aws-lc-rs = "1"
+base64 = "0.23"
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database"] }
+laravel-organization = { version = "0.5", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["net"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

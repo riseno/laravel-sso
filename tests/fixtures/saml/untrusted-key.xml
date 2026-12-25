@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response-1" Version="2.0" IssueInstant="2027-01-04T09:00:00Z" Destination="https://acme.example.test/saml/acs" InResponseTo="_req-1">
+  <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+  
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  <saml:Assertion ID="_assertion-1" Version="2.0" IssueInstant="2027-01-04T09:00:00Z">
+    <saml:Issuer>https://idp.example.test/metadata</saml:Issuer>
+    <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_assertion-1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>hiFIOXzThpJnzzsqDHLAieJqGrl/zn5M5bEFZO/GPFA=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>V67Ymg+HbL+PJSMq5Kv/o1pmgvbQGAUgU3BGKaHesKvgXjZEiN+GwlAOMgg5gTrB
+vm3+yg5cfHUekdEfRG84HTq/Wx11IOPFZmiKaIAWrG5I7ofVwp7PZp2JdaJkGUL3
+LKuzkVXj//Gbgptie/bs7gCNA4p/BBwrRNST1dVSJwkk2GUPZeRzZMfYKlBJ4Toy
+mJgY6zdw/8rZ/zZP/bfXENYnxxDjltTfEXPaxOG9HHIPf+V1Go2YK5Bz/lGmxo0i
+42g+QhoSnAp5IR7+2m5y0S61urYweexxVq5dgoD3G7EUZyEXHSyyHUHcqQrbK3E4
+giNLlinKtXfApA0u0GqK5A==</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIIDSTCCAjGgAwIBAgIUYNu1jrqMtw6l5S7fChAr9oBTx6swDQYJKoZIhvcNAQEL
+BQAwMzExMC8GA1UEAwwobGFyYXZlbC1zc28gdmVjdG9ycyBhdHRhY2tlciAodGVz
+dCBvbmx5KTAgFw0yNjEyMjUwMjE2NTVaGA8yMTI2MTIwMTAyMTY1NVowMzExMC8G
+A1UEAwwobGFyYXZlbC1zc28gdmVjdG9ycyBhdHRhY2tlciAodGVzdCBvbmx5KTCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJZgSdvowURWzCcUy8R2tj4T
+67++krLQPEg5ZhTXb5F/J/yd49cdvJH64wpXiH6ckgVRxcxxB8KiPYwgrSf23Imo
+xe/thN/PyawgKqMKoazO2LUqjce8jpkggFB/JCmuaanguf8aeZw+x6vSI8xSBzOw
+F1kbrgFi8NsRW1AlefxkorkySErspc8K9ZnqLnAGQPN9PwvxDxxg70Nr/14l+nD4
+Ij3Ju/vmHSrwTyi5avYfxUJ7acQJipzwwcnQw01DVBO0yQ3bWP61bOPQpAGS4Sxz
+aTTriIavIyIJ+gZ6KlhOLc6F49dQ5isjR+VofCIlI9mtcr08vAW3meBhOZyDw38C
+AwEAAaNTMFEwHQYDVR0OBBYEFIYHuLQG4e1aw/HUSdWG/5xyVAYgMB8GA1UdIwQY
+MBaAFIYHuLQG4e1aw/HUSdWG/5xyVAYgMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+hvcNAQELBQADggEBAArHSOdK580tiZpI6X83bXB78q1/tgE/a9LqN+gchMMN9YN/
+X/8VHvz4iZdI6UP9d3nkc5lcfJ/WKWzQIjMrWooz0IlKlz047ovK6HfU+qliS+c2
+07OFYWUeA0ngsENMglo3tTG6fYfNM5DYDLsd54tSKa81DKLIbkGOzp0tTM5shkKf
+WQgq5z6qWWw7b91xCypazhEcJ5/yU3r+EEX7cYiwp1LCzBbQFbms8Wdu4jESzuFx
+xCmdlvZ3aOpARlIrO7i6kWH+W6qF+y72bFXnY4E93QL9zCRMflFUZbeXan36iiCB
+IyhTq/gqc8zaHUWv5KUIV9d08D6TbmRtnwQzjc4=
+</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>
+    <saml:Subject>
+      <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">admin@acme.test</saml:NameID>
+      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <saml:SubjectConfirmationData InResponseTo="_req-1" NotOnOrAfter="2027-01-04T09:05:00Z" Recipient="https://acme.example.test/saml/acs"/>
+      </saml:SubjectConfirmation>
+    </saml:Subject>
+    <saml:Conditions NotBefore="2027-01-04T08:59:00Z" NotOnOrAfter="2027-01-04T09:05:00Z">
+      <saml:AudienceRestriction><saml:Audience>https://acme.example.test/saml/metadata</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+    <saml:AuthnStatement AuthnInstant="2027-01-04T09:00:00Z" SessionIndex="_session-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>
+    <saml:AttributeStatement>
+      <saml:Attribute Name="email"><saml:AttributeValue>admin@acme.test</saml:AttributeValue></saml:Attribute>
+      <saml:Attribute Name="groups"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute>
+    </saml:AttributeStatement>
+  </saml:Assertion>
+</samlp:Response>
