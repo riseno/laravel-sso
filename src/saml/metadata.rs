@@ -1,7 +1,7 @@
 //! Metadata both ways: the identity provider's, read into a connection's settings, and the
 //! application's, for the identity provider's admin to import.
 
-use laravel::http::Request;
+use laravel::http::{IntoResponse, Request, Response};
 use laravel_rust_saml2_core::{BINDING_HTTP_REDIRECT, build_sp_metadata_at, parse_idp_metadata};
 
 use crate::oidc::callback_url;
@@ -30,14 +30,18 @@ impl Saml {
             field: "metadata",
             reason,
         };
-        let metadata = parse_idp_metadata(xml).map_err(|error| invalid(error.to_string()))?;
+        let metadata = parse_idp_metadata(xml).map_err(|error| {
+            invalid(format!(
+                "{error}: give the identity provider's metadata as it exports it"
+            ))
+        })?;
         let Some(sso) = metadata
             .sso_services
             .iter()
             .find(|service| service.binding == BINDING_HTTP_REDIRECT)
         else {
             return Err(invalid(
-                "it has no SingleSignOnService for the HTTP-Redirect binding".to_owned(),
+                "it has no SingleSignOnService for the HTTP-Redirect binding: turn on HTTP-Redirect at the identity provider, or give its settings with Saml::new".to_owned(),
             ));
         };
         let mut certificates = metadata
@@ -45,7 +49,9 @@ impl Saml {
             .iter()
             .map(|certificate| certificate.to_base64());
         let Some(first) = certificates.next() else {
-            return Err(invalid("it has no signing certificate".to_owned()));
+            return Err(invalid(
+                "it has no signing certificate: export it again once it has one, or give the certificate with Saml::new".to_owned(),
+            ));
         };
         let mut saml = Self::new(metadata.entity_id, &sso.location, first)
             .sign_requests(metadata.want_authn_requests_signed);
@@ -72,12 +78,14 @@ impl Saml {
     /// it can't be fetched, and [`from_metadata_xml`](Self::from_metadata_xml)'s.
     pub async fn from_metadata_url(url: &str) -> laravel::Result<Self> {
         let checked = fetch::check(url)?;
-        let request = fetch::get(&checked).accept("application/samlmetadata+xml, application/xml");
+        let request = fetch::get(&checked)
+            .await
+            .accept("application/samlmetadata+xml, application/xml");
         let xml = fetch::text(request)
             .await
             .map_err(|reason| Error::InvalidSettings {
                 field: "metadata_url",
-                reason: format!("its metadata at {url}: {reason}"),
+                reason: format!("its metadata at {url}: {reason}: check the address"),
             })?;
         Ok(Self::from_metadata_xml(&xml)?)
     }
@@ -86,16 +94,16 @@ impl Saml {
 impl Connection {
     /// The application's SAML metadata, for the identity provider's admin to import: its entity
     /// ID, its ACS, which is the callback on the request's host, and the certificate it signs
-    /// requests with, if it signs them. Serve it from a route of the application's, such as
-    /// `/sso/{connection}/metadata`, its entity ID unless
-    /// [`Saml::sp_entity_id`](crate::Saml::sp_entity_id) sets one.
+    /// requests with, if it signs them, as a response of `application/samlmetadata+xml`. Serve it
+    /// from a route of the application's, such as `/sso/{connection}/metadata`, its entity ID
+    /// unless [`Saml::sp_entity_id`](crate::Saml::sp_entity_id) sets one.
     ///
     /// ```no_run
     /// use laravel::prelude::*;
     /// use laravel::str::Uuid;
     /// use laravel_sso::Connection;
     ///
-    /// pub async fn metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<String> {
+    /// pub async fn metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Response> {
     ///     Connection::find_or_fail(id).await?.sp_metadata(&request)
     /// }
     /// ```
@@ -104,7 +112,7 @@ impl Connection {
     ///
     /// [`Error::WrongDriver`] for an OpenID Connect connection, and [`Error::InvalidSettings`]
     /// for a callback the identity provider couldn't post to, such as one on plain http.
-    pub fn sp_metadata(&self, request: &Request) -> laravel::Result<String> {
+    pub fn sp_metadata(&self, request: &Request) -> laravel::Result<Response> {
         let Settings::Saml(saml) = &self.settings else {
             return Err(Error::WrongDriver {
                 connection: self.id,
@@ -117,7 +125,8 @@ impl Connection {
             super::sp_entity_id(saml, self, request),
             callback_url(request, self),
         )?;
-        Ok(build_sp_metadata_at(client.config(), None, None, None)
-            .map_err(|error| super::misconfigured(&error))?)
+        let xml = build_sp_metadata_at(client.config(), None, None, None)
+            .map_err(|error| super::misconfigured(&error))?;
+        Ok(xml.with_header("content-type", "application/samlmetadata+xml"))
     }
 }

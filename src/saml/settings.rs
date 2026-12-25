@@ -176,7 +176,12 @@ impl Saml {
             .iter()
             .map(|certificate| X509Certificate::from_pem_or_base64(certificate))
             .collect::<Result<_, _>>()
-            .map_err(|error| invalid("certificates", error.to_string()))?;
+            .map_err(|error| {
+                invalid(
+                    "certificates",
+                    format!("{error}: give each as PEM or base64, as the identity provider's metadata has it"),
+                )
+            })?;
         Ok(IdpConfig::new(&self.entity_id, &self.sso_url, certificates))
     }
 
@@ -187,7 +192,10 @@ impl Saml {
             .validate()
             .map_err(|error| invalid("saml", error.to_string()))?;
         let named = |field, value: &Option<String>| match value {
-            Some(value) if value.trim().is_empty() => Err(invalid(field, "it's empty".to_owned())),
+            Some(value) if value.trim().is_empty() => Err(invalid(
+                field,
+                "it's empty: name one, or leave it out".to_owned(),
+            )),
             _ => Ok(()),
         };
         named("sp_entity_id", &self.sp_entity_id)?;
@@ -225,7 +233,9 @@ impl Saml {
         let mut last = i64::MIN;
         for certificate in &self.idp().map_err(|error| error.hint())?.certificates {
             let parsed = x509_cert::Certificate::from_der(certificate.as_der())
-                .map_err(|error| format!("a certificate can't be read: {error}"))?;
+                .map_err(|error| {
+                    format!("a certificate can't be read: {error}: replace it with the identity provider's, as PEM or base64")
+                })?;
             let expires = parsed.tbs_certificate().validity().not_after;
             last =
                 last.max(i64::try_from(expires.to_unix_duration().as_secs()).unwrap_or(i64::MAX));

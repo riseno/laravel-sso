@@ -23,7 +23,7 @@ pub(crate) fn check(claims: &Map<String, Value>, expected: &Expected<'_>) -> Res
 
     if text("iss") != Some(expected.issuer) {
         return Err(format!(
-            "it was issued by {:?}, not {}",
+            "it was issued by {:?}, not {}: set the connection's issuer to the one its tokens name",
             text("iss"),
             expected.issuer
         ));
@@ -34,14 +34,16 @@ pub(crate) fn check(claims: &Map<String, Value>, expected: &Expected<'_>) -> Res
         _ => Vec::new(),
     };
     if !audiences.contains(&expected.client_id) {
-        return Err(format!("it's for {audiences:?}, not this client"));
+        return Err(format!(
+            "it's for {audiences:?}, not this client: check the connection's client ID"
+        ));
     }
     // With other audiences, the party it was issued to must be this client...
     if (audiences.len() > 1 || claims.contains_key("azp"))
         && text("azp") != Some(expected.client_id)
     {
         return Err(format!(
-            "it was issued to {:?}, not this client",
+            "it was issued to {:?}, not this client: check the connection's client ID",
             text("azp")
         ));
     }
@@ -49,18 +51,21 @@ pub(crate) fn check(claims: &Map<String, Value>, expected: &Expected<'_>) -> Res
         return Err("it has no expiry".to_owned());
     };
     if expected.now >= expires + LEEWAY {
-        return Err("it has expired".to_owned());
+        return Err("it has expired: check this server's clock".to_owned());
     }
     match time("iat") {
         Some(issued) if issued <= expected.now + LEEWAY => {}
-        Some(_) => return Err("it was issued in the future".to_owned()),
+        Some(_) => return Err("it was issued in the future: check this server's clock".to_owned()),
         None => return Err("it has no issue time".to_owned()),
     }
     if time("nbf").is_some_and(|not_before| expected.now + LEEWAY < not_before) {
-        return Err("it isn't valid yet".to_owned());
+        return Err("it isn't valid yet: check this server's clock".to_owned());
     }
     if !text("nonce").is_some_and(|nonce| token::same(nonce, expected.nonce)) {
-        return Err("its nonce isn't this sign-in's".to_owned());
+        return Err(
+            "its nonce isn't this sign-in's: a replay, or an answer to another sign-in, so start the sign-in again"
+                .to_owned(),
+        );
     }
     match text("sub") {
         Some(subject) if !subject.is_empty() && subject.len() <= 255 => Ok(()),

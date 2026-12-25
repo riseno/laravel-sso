@@ -3,9 +3,14 @@ use laravel::str::Uuid;
 
 use crate::Driver;
 
-/// Why a single sign-on call was refused. Its `Display` is a short message a visitor may see,
-/// which never says what failed verification; [`code`](Self::code) is a stable name to match on,
-/// and [`hint`](Self::hint) says what went wrong and what to do, for the developer and the logs.
+/// The claim a transient NameID lacks, as [`Error::MissingClaim`] names it.
+pub(crate) const TRANSIENT_NAME_ID: &str = "persistent NameID";
+
+/// Why a single sign-on call was refused. Its `Display` is a short message: a sign-in's refusal,
+/// which a visitor may see, never says what failed verification, and the admin's calls' errors,
+/// `InvalidSettings`, `UnsafeUrl` and `CheckFailed`, say what to fix. [`code`](Self::code) is a
+/// stable name to match on, and [`hint`](Self::hint) says what went wrong and what to do, for the
+/// developer and the logs.
 ///
 /// The package's async calls return a `laravel::Error` that carries it, so a handler that returns
 /// it with `?` answers its status: `403` for a sign-in that can't be trusted, `404` for a
@@ -43,14 +48,18 @@ pub enum Error {
     #[status(404)]
     WrongDriver { connection: Uuid, driver: Driver },
 
-    /// The settings can't be saved: `field` is the one, and `reason` says why.
+    /// The settings can't be used: `field` is the one, or `acs` for a SAML callback on plain
+    /// http, and `reason` says why and what to do.
     #[error("These single sign-on settings can't be used: {reason}")]
     #[status(422)]
     InvalidSettings { field: &'static str, reason: String },
 
-    /// The package won't send requests to the address: it isn't https, or it's on a private
-    /// network, which `SsoServiceProvider::allow_local_idps` allows in development.
-    #[error("This address can't be used for single sign-on")]
+    /// The package won't send requests to the address: it isn't https, has a user name or
+    /// password, or is on a private network, which `SsoServiceProvider::allow_local_idps` allows
+    /// in development. The message says what an address needs, not which it lacks.
+    #[error(
+        "Use the identity provider's https address on the public internet, without a user name or password."
+    )]
     #[status(422)]
     UnsafeUrl { url: String, reason: String },
 
@@ -161,11 +170,11 @@ impl Error {
     pub fn hint(&self) -> String {
         match self {
             Self::ConnectionNotFound { connection } => format!(
-                "No connection {connection} is in reach: it isn't in the current organization, or Connection::find_active found it isn't active"
+                "No connection {connection} is in reach: it isn't in the current organization, or it isn't active. Check the ID and the organization the request is in, or activate the connection"
             ),
-            Self::WrongDriver { connection, driver } => {
-                format!("Connection {connection} signs in with {driver}, which doesn't have this")
-            }
+            Self::WrongDriver { connection, driver } => format!(
+                "Connection {connection} signs in with {driver}, which doesn't have this: call it on a connection of the other protocol, as `driver()` tells"
+            ),
             Self::InvalidSettings { field, reason } => {
                 format!("The `{field}` setting can't be used: {reason}")
             }
@@ -175,9 +184,9 @@ impl Error {
             Self::CheckFailed { connection, reason } => {
                 format!("Connection {connection} failed its check: {reason}")
             }
-            Self::Denied { connection } => {
-                format!("The user cancelled at connection {connection}'s identity provider")
-            }
+            Self::Denied { connection } => format!(
+                "The user cancelled at connection {connection}'s identity provider: nothing needs fixing, and they may start the sign-in again"
+            ),
             Self::InvalidState { connection, reason } => format!(
                 "The callback to connection {connection} doesn't match a sign-in this browser started: {reason}. Start the sign-in again from the redirect route"
             ),
@@ -191,7 +200,10 @@ impl Error {
                 format!("Connection {connection}'s SAML response was refused: {reason}")
             }
             Self::Replayed { connection } => format!(
-                "Connection {connection} was sent an assertion used before: a replay, or the browser posted the same response twice"
+                "Connection {connection} was sent an assertion used before: a replay, or the browser posted the same response twice. Start the sign-in again from the redirect route"
+            ),
+            Self::MissingClaim { connection, claim } if claim == TRANSIENT_NAME_ID => format!(
+                "Connection {connection}'s identity provider sent a transient NameID, which changes at every sign-in: have it send a persistent NameID, or read the subject from an attribute that stays the same with Saml::subject_attribute(..)"
             ),
             Self::MissingClaim { connection, claim } => format!(
                 "Connection {connection}'s identity provider sent no {claim}: add it to what the identity provider releases to this application"
@@ -200,7 +212,7 @@ impl Error {
                 connection,
                 subject,
             } => format!(
-                "{subject} at connection {connection} is linked to another user already: unlink it first"
+                "{subject} at connection {connection} is linked to another user already: unlink it first, finding the link with connection.identities() or Identity::find"
             ),
         }
     }

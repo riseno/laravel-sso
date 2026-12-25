@@ -7,7 +7,6 @@
 //! provider in development on `localhost` or in Docker.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::LazyLock;
 
 use laravel::http::client::{Client, Error as ClientError, PendingRequest, reqwest};
 use laravel::stream::TryStreamExt;
@@ -19,8 +18,16 @@ use crate::Error;
 
 const MAX_BODY: usize = 1 << 20;
 
-static PUBLIC: LazyLock<Client> = LazyLock::new(|| client(false));
-static LOCAL: LazyLock<Client> = LazyLock::new(|| client(true));
+/// The application's client for identity providers, which the provider registers: each
+/// application's own, as a pooled connection is driven by the runtime that opened it, and a
+/// test's runtime stops with its test while other tests' applications go on.
+pub(crate) struct IdpClient(Client);
+
+impl IdpClient {
+    pub(crate) fn new(local: bool) -> Self {
+        Self(client(local))
+    }
+}
 
 fn client(local: bool) -> Client {
     Client::new()
@@ -71,17 +78,20 @@ pub(crate) fn check(url: &str) -> Result<Url, Error> {
 }
 
 /// A GET request to a URL [`check`] passed.
-pub(crate) fn get(url: &Url) -> PendingRequest {
-    sender().get(url.as_str()).accept_json()
+pub(crate) async fn get(url: &Url) -> PendingRequest {
+    sender().await.get(url.as_str()).accept_json()
 }
 
 /// A POST request to a URL [`check`] passed.
-pub(crate) fn post(url: &Url) -> PendingRequest {
-    sender().post(url.as_str()).accept_json()
+pub(crate) async fn post(url: &Url) -> PendingRequest {
+    sender().await.post(url.as_str()).accept_json()
 }
 
-fn sender() -> &'static Client {
-    if local() { &LOCAL } else { &PUBLIC }
+/// The application's [`IdpClient`], or one of its own where the provider isn't registered.
+async fn sender() -> Client {
+    laravel::resolve::<IdpClient>()
+        .await
+        .map_or_else(|_| client(local()), |sender| sender.0.clone())
 }
 
 /// Sends the request and reads its JSON body, as [`body`] does.

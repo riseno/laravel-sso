@@ -20,6 +20,9 @@ pub(crate) struct Discovery {
     /// Whether the identity provider names itself in every callback, as RFC 9207's `iss`.
     #[serde(default)]
     pub(crate) authorization_response_iss_parameter_supported: bool,
+    /// Where the browser signs out (RP-Initiated Logout 1.0), if it says.
+    #[serde(default)]
+    pub(crate) end_session_endpoint: Option<String>,
 }
 
 fn key(name: &str, url: &str) -> String {
@@ -41,16 +44,17 @@ pub(crate) async fn discover(
         // Discovery 4.1: a path's last `/` goes before the well-known path is added...
         let url = format!("{}/.well-known/openid-configuration", oidc.issuer.trim_end_matches('/'));
         let url = fetch::check(&url).map_err(|error| error.hint())?;
-        let discovery: Discovery = fetch::json(fetch::get(&url))
+        let discovery: Discovery = fetch::json(fetch::get(&url).await)
             .await
-            .map_err(|reason| format!("its discovery document at {url}: {reason}"))?;
+            .map_err(|reason| format!("its discovery document at {url}: {reason}: check the issuer, the address before /.well-known/openid-configuration"))?;
         if discovery.issuer != oidc.issuer {
             return Err(format!(
                 "its discovery document names the issuer {}, not {}: set the connection's issuer to the one it names",
                 discovery.issuer, oidc.issuer
             ));
         }
-        for endpoint in [&discovery.authorization_endpoint, &discovery.token_endpoint, &discovery.jwks_uri] {
+        let endpoints = [&discovery.authorization_endpoint, &discovery.token_endpoint, &discovery.jwks_uri];
+        for endpoint in endpoints.into_iter().chain(&discovery.end_session_endpoint) {
             fetch::check(endpoint).map_err(|error| error.hint())?;
         }
         Ok(discovery)
@@ -70,11 +74,11 @@ async fn jwks(discovery: &Discovery, fresh: bool) -> laravel::Result<Result<Valu
     }
     let fetched = async {
         let url = fetch::check(&discovery.jwks_uri).map_err(|error| error.hint())?;
-        let keys: Value = fetch::json(fetch::get(&url))
+        let keys: Value = fetch::json(fetch::get(&url).await)
             .await
-            .map_err(|reason| format!("its signing keys at {url}: {reason}"))?;
+            .map_err(|reason| format!("its signing keys at {url}: {reason}: check its discovery document's jwks_uri"))?;
         if !keys.get("keys").is_some_and(Value::is_array) {
-            return Err(format!("its signing keys at {url} aren't a JWK set"));
+            return Err(format!("its signing keys at {url} aren't a JWK set: check its discovery document's jwks_uri"));
         }
         Ok(keys)
     }
@@ -113,11 +117,11 @@ pub(crate) async fn signing_key(
     }
     Ok(Err(match &jws.header.kid {
         Some(kid) => format!(
-            "no {} key in the issuer's signing keys has the kid `{kid}`",
+            "no {} key in the issuer's signing keys has the kid `{kid}`: if it rotated its keys, sign in again in a minute, as they're fetched again",
             jws.header.alg
         ),
         None => format!(
-            "the token names no kid, and the issuer hasn't exactly one {} key",
+            "the token names no kid, and the issuer hasn't exactly one {} key: have it name its key in each token",
             jws.header.alg
         ),
     }))
@@ -159,7 +163,7 @@ pub(crate) async fn check(oidc: &Oidc) -> laravel::Result<Result<(), String>> {
         Ok(Ok(()))
     } else {
         Ok(Err(format!(
-            "its signing keys at {} have no RSA or EC key for signatures",
+            "its signing keys at {} have no RSA or EC key for signatures: have it sign ID tokens with one, such as RS256, not a shared secret",
             discovery.jwks_uri
         )))
     }

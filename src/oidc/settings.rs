@@ -134,23 +134,35 @@ impl Oidc {
         };
         fetch::check(&self.issuer)?;
         if self.issuer.contains(['?', '#']) {
-            return Err(invalid("issuer", "an issuer has no query or fragment"));
+            return Err(invalid(
+                "issuer",
+                "an issuer has no query or fragment: take it from the discovery document's `issuer`",
+            ));
         }
         if self.client_id.trim().is_empty() || self.client_id.len() > 255 {
             return Err(invalid("client_id", "it must be 1 to 255 characters"));
         }
         if self.client_secret.is_empty() {
-            return Err(invalid("client_secret", "it's empty"));
+            return Err(invalid(
+                "client_secret",
+                "it's empty: give the secret the identity provider made for the client",
+            ));
         }
         if self
             .scopes
             .iter()
             .any(|scope| scope.is_empty() || scope.contains(char::is_whitespace))
         {
-            return Err(invalid("scopes", "a scope is one word"));
+            return Err(invalid(
+                "scopes",
+                "a scope is one word: give each on its own, as `.scopes([\"groups\", \"offline_access\"])`",
+            ));
         }
         if self.groups_claim.trim().is_empty() {
-            return Err(invalid("groups_claim", "it's empty"));
+            return Err(invalid(
+                "groups_claim",
+                "it's empty: name the claim, or leave it out for `groups`",
+            ));
         }
         Ok(())
     }

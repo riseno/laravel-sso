@@ -9,6 +9,7 @@ use laravel_rust_saml2_core::{
 };
 use serde_json::json;
 
+use crate::error::TRANSIENT_NAME_ID;
 use crate::models::{login, replay};
 use crate::saml::{Saml, client, sp_entity_id};
 use crate::{Connection, Driver, Error, SsoUser};
@@ -119,27 +120,53 @@ fn verify(
         }
         verified => verified,
     };
-    verified.map_err(|error| match error {
-        Saml2Error::StatusNotSuccess { .. } => Error::Provider {
+    verified.map_err(|error| {
+        let refused = |fix: &str| Error::InvalidResponse {
             connection,
-            reason: error.to_string(),
-        },
-        Saml2Error::MissingNameId => Error::MissingClaim {
-            connection,
-            claim: "NameID".to_owned(),
-        },
-        Saml2Error::EncryptedAssertionUnsupported | Saml2Error::EncryptedNameIdUnsupported => {
-            Error::InvalidResponse {
+            reason: format!("{error}: {fix}"),
+        };
+        match error {
+            Saml2Error::StatusNotSuccess { .. } => Error::Provider {
                 connection,
-                reason: format!(
-                    "{error}: turn off assertion encryption for this application at the identity provider"
-                ),
+                reason: format!("{error}: its log says why"),
+            },
+            Saml2Error::MissingNameId => Error::MissingClaim {
+                connection,
+                claim: "NameID".to_owned(),
+            },
+            Saml2Error::EncryptedAssertionUnsupported | Saml2Error::EncryptedNameIdUnsupported => {
+                refused("turn off assertion encryption for this application at the identity provider")
             }
+            Saml2Error::SignatureMissing(_) => {
+                refused("have the identity provider sign the assertion or the whole response")
+            }
+            Saml2Error::UnsupportedAlgorithm(_) => {
+                refused("have the identity provider sign with RSA-SHA256 or stronger")
+            }
+            Saml2Error::InvalidSignature => refused(
+                "if the identity provider rolled its certificate over, add the new one to the connection",
+            ),
+            Saml2Error::InvalidIssuer { .. } => refused(
+                "set the connection's entity ID to the one the identity provider's responses name",
+            ),
+            Saml2Error::InvalidAudience { .. } => refused(
+                "set this application's entity ID, its audience, at the identity provider to that one",
+            ),
+            Saml2Error::InvalidDestination { .. } | Saml2Error::InvalidSubjectConfirmation(_) => {
+                refused("set this application's ACS URL at the identity provider to the connection's callback")
+            }
+            Saml2Error::AssertionNotYetValid
+            | Saml2Error::AssertionExpired
+            | Saml2Error::SessionExpired => {
+                refused("check this server's clock, and start the sign-in again")
+            }
+            Saml2Error::InvalidInResponseTo { .. } => {
+                refused("it answers another sign-in: start the sign-in again from the redirect route")
+            }
+            _ => refused(
+                "an identity provider's own response doesn't fail this, so it was forged or changed on the way",
+            ),
         }
-        error => Error::InvalidResponse {
-            connection,
-            reason: error.to_string(),
-        },
     })
 }
 
@@ -160,7 +187,7 @@ fn signed_in(
     let subject = match &saml.subject_attribute {
         Some(name) => first(values(assertion, [name.as_str()])).ok_or_else(|| missing(name))?,
         None if assertion.name_id_format.as_deref() == Some(NAMEID_TRANSIENT) => {
-            return Err(missing("persistent NameID"));
+            return Err(missing(TRANSIENT_NAME_ID));
         }
         None => assertion.name_id.clone(),
     };
@@ -282,7 +309,7 @@ mod tests {
         for (name, reason) in [
             (
                 "unsigned",
-                "neither the response nor its assertion is signed",
+                "neither the response nor its assertion is signed: have the identity provider sign the assertion or the whole response",
             ),
             ("tampered-attribute", "digest mismatch"),
             ("tampered-name-id", "digest mismatch"),

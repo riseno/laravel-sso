@@ -7,6 +7,8 @@ mod common;
 
 use common::*;
 use laravel::event;
+use laravel::prelude::*;
+use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel_sso::ClientAuth;
 use laravel_sso::events::{LoginFailed, LoginSucceeded};
@@ -762,6 +764,12 @@ async fn an_issuer_must_be_https_on_the_public_internet() {
         let error = error(create(issuer).await);
         assert_eq!(error.code(), "sso.unsafe_url", "{issuer}");
         assert!(error.hint().contains(reason), "{issuer}: {}", error.hint());
+        // The admin sees what an address needs, whichever it lacks, and no more...
+        assert_eq!(
+            error.to_string(),
+            "Use the identity provider's https address on the public internet, without a user name or password.",
+            "{issuer}"
+        );
     }
     for (issuer, field) in [
         ("https://idp.example.com?tenant=acme", "issuer"),
@@ -809,4 +817,63 @@ async fn an_application_may_allow_identity_providers_in_development() {
             .await
             .unwrap_or_else(|error| panic!("{issuer}: {error}"));
     }
+}
+
+fn logout_routes(route: &mut Router) {
+    route.get("/sso/{connection}/logout", logout);
+}
+
+/// Out of the identity provider too, as a sign-out route does once it's signed them out here.
+async fn logout(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    let connection = Connection::find_or_fail(id).await?;
+    Ok(Redirect::to(
+        connection.logout_url(&request, "/login").await?,
+    ))
+}
+
+/// RP-initiated logout: an identity provider with an end-session endpoint signs them out there,
+/// then sends them back; without one, as with SAML, they're back at once.
+#[tokio::test]
+async fn signing_out_goes_through_the_identity_provider_s_end_session_endpoint() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url, SsoServiceProvider::new()).with_routing(|routing, _| {
+            routing.web(|route| guests(route, logout_routes));
+        })
+    })
+    .await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let mut connection = cluster.connection(&idp).await;
+    let saml = cluster.saml_connection(SamlIdp::new().saml()).await;
+    let logout = async |connection: &Connection| {
+        let response = cluster
+            .get(0, format!("/sso/{}/logout", connection.id))
+            .await;
+        response.assert_redirect();
+        response.header("location").unwrap().to_owned()
+    };
+    let back = format!("{ORIGIN}/login");
+
+    assert_eq!(logout(&connection).await, back);
+    assert_eq!(logout(&saml).await, back);
+
+    idp.discovery(
+        json!({ "end_session_endpoint": "https://idp.example.com/logout?ui_locales=en" }),
+    );
+    cluster
+        .on(0, async || connection.check().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        logout(&connection).await,
+        format!(
+            "https://idp.example.com/logout?ui_locales=en&client_id=acme-app&post_logout_redirect_uri={}",
+            urlencode(&back)
+        )
+    );
+
+    // It's an endpoint of the identity provider's like the others, checked as they are.
+    idp.discovery(json!({ "end_session_endpoint": "http://idp.example.com/logout" }));
+    let failed = error(cluster.on(0, async || connection.check().await).await);
+    assert!(failed.hint().contains("isn't https"), "{}", failed.hint());
 }

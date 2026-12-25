@@ -401,3 +401,26 @@ async fn a_disabled_connection_signs_no_one_in_however_it_was_read() {
         .assert_not_found()
         .assert_cookie_missing("laravel_sso");
 }
+
+/// Disabling a connection voids the sign-ins under way, so activating it again, within their 10
+/// minutes, doesn't let them finish.
+#[tokio::test]
+async fn a_sign_in_under_way_when_disabled_fails_once_it_s_active_again() {
+    let cluster = cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let mut connection = cluster.connection(&idp).await;
+    let redirect = cluster.redirect(&connection, None).await;
+    let callback = idp.approve(&redirect);
+
+    cluster
+        .on(0, async || {
+            connection.disable().await?;
+            connection.activate().await
+        })
+        .await
+        .unwrap();
+    let response = cluster.get(0, callback).with_cookies_from(&redirect).await;
+    response.assert_forbidden();
+    refused(&response, "sso.invalid_state", "no sign-in has its state");
+}

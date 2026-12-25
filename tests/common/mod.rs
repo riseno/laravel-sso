@@ -845,7 +845,7 @@ fn acs_routes(route: &mut Router) {
     route.get("/sso/{connection}/metadata", sp_metadata);
 }
 
-async fn sp_metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<String> {
+async fn sp_metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Response> {
     Connection::find_or_fail(id).await?.sp_metadata(&request)
 }
 

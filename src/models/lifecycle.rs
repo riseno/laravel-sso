@@ -91,7 +91,8 @@ impl Connection {
         if secret_moves {
             return Err(Error::InvalidSettings {
                 field: "client_secret",
-                reason: "another issuer needs the client secret again".to_owned(),
+                reason: "another issuer needs the client secret again: give it with the new issuer"
+                    .to_owned(),
             }
             .into());
         }

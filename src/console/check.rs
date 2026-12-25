@@ -4,11 +4,12 @@ use laravel::console::{Console, clap};
 use laravel::str::Uuid;
 
 use super::Organizations;
+use crate::integrations::organization::slug;
 use crate::{Connection, Error};
 
 /// Check every active connection's identity provider, as `Connection::check` does, and report the
-/// ones that fail, so a rotated secret, a moved issuer or an expiring certificate is found before
-/// people can't sign in.
+/// ones that fail, and the warnings of those that pass, so a rotated secret, a moved issuer or an
+/// expiring certificate is found before people can't sign in.
 #[derive(clap::Parser)]
 #[command(name = "sso:check")]
 pub(crate) struct Check {
@@ -19,13 +20,20 @@ pub(crate) struct Check {
     organizations: Organizations,
 }
 
+/// What a check of one organization's connections found: how many it checked, what failed, and
+/// what warned.
+type Checked = (usize, Vec<String>, Vec<String>);
+
 #[laravel::console::command]
 impl Check {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let only = self.connection;
-        let checked = self.organizations.each(|| check(only)).await?;
-        let total: usize = checked.iter().map(|(count, _)| count).sum();
-        let failed: Vec<String> = checked.into_iter().flat_map(|(_, failed)| failed).collect();
+        let (mut total, mut failed, mut warned) = (0, Vec::new(), Vec::new());
+        for (count, failures, warnings) in self.organizations.each(|| check(only)).await? {
+            total += count;
+            failed.extend(failures);
+            warned.extend(warnings);
+        }
         if let Some(id) = only
             && total == 0
         {
@@ -36,9 +44,13 @@ impl Check {
         for failure in &failed {
             console.error(failure);
         }
+        for warning in &warned {
+            console.warn(warning);
+        }
         console.info(format!(
-            "Connections checked: {total}. Failed: {}.",
-            failed.len()
+            "Connections checked: {total}. Failed: {}. Warnings: {}.",
+            failed.len(),
+            warned.len()
         ));
         if failed.is_empty() {
             return Ok(());
@@ -50,24 +62,44 @@ impl Check {
     }
 }
 
-/// Checks the current organization's active connections, or the one with the ID `only`: how many
-/// it checked, and what failed.
-async fn check(only: Option<Uuid>) -> laravel::Result<(usize, Vec<String>)> {
+/// Checks the current organization's active connections, or the one with the ID `only`.
+async fn check(only: Option<Uuid>) -> laravel::Result<Checked> {
     let connections = match only {
         Some(id) => Connection::find(id).await?.into_iter().collect(),
         None => Connection::active().await?,
     };
     let total = connections.len();
-    let mut failed = Vec::new();
+    let (mut failed, mut warned) = (Vec::new(), Vec::new());
     for mut connection in connections {
-        if let Err(error) = connection.check().await {
-            // On one line: the hint has what the identity provider answered...
-            let reason = Error::from_laravel(&error)
-                .map_or_else(|| error.to_string(), Error::hint)
+        let (id, organization) = (connection.id, connection.organization_id);
+        match connection.check().await {
+            Ok(None) => {}
+            Ok(Some(warning)) => {
+                tracing::warn!(connection = %id, organization, "single sign-on check warned: {warning}");
+                warned.push(format!("{}: {warning}", named(&connection)));
+            }
+            Err(error) => {
+                // On one line: the reason has what the identity provider answered...
+                let reason = match Error::from_laravel(&error) {
+                    Some(Error::CheckFailed { reason, .. }) => reason.clone(),
+                    Some(refused) => refused.hint(),
+                    None => error.to_string(),
+                }
                 .replace(char::is_control, " ");
-            tracing::warn!(connection = %connection.id, organization = connection.organization_id, "single sign-on check failed: {reason}");
-            failed.push(format!("{}: {reason}", connection.name));
+                tracing::warn!(connection = %id, organization, "single sign-on check failed: {reason}");
+                failed.push(format!("{}: {reason}", named(&connection)));
+            }
         }
     }
-    Ok((total, failed))
+    Ok((total, failed, warned))
+}
+
+/// Whose connection a line is about: the organization's slug, with the feature, the connection's
+/// name and its ID, such as `acme: Okta (01a2...)`.
+fn named(connection: &Connection) -> String {
+    let named = format!("{} ({})", connection.name, connection.id);
+    match slug() {
+        Some(slug) => format!("{slug}: {named}"),
+        None => named,
+    }
 }

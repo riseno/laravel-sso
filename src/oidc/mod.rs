@@ -127,12 +127,16 @@ pub(crate) async fn user(
             .map(|text| format!(": {text}"))
             .unwrap_or_default();
         return Err(provider(format!(
-            "it answered the sign-in with `{error}`{description}"
+            "it answered the sign-in with `{error}`{description}: its log says why"
         ))
         .into());
     }
     let Some(code) = query.get("code").filter(|code| !code.is_empty()) else {
-        return Err(provider("it sent the callback no code".to_owned()).into());
+        return Err(provider(
+            "it sent the callback no code: set its client to the authorization code flow"
+                .to_owned(),
+        )
+        .into());
     };
     if login.payload.issuer != oidc.issuer {
         return Err(Error::InvalidState {
@@ -147,14 +151,14 @@ pub(crate) async fn user(
     match query.get("iss") {
         Some(iss) if *iss != discovery.issuer => {
             return Err(invalid(format!(
-                "the callback names the issuer {iss}, not {}",
+                "the callback names the issuer {iss}, not {}: if this identity provider sent it, set the connection's issuer to the one it names",
                 discovery.issuer
             ))
             .into());
         }
         None if discovery.authorization_response_iss_parameter_supported => {
             return Err(invalid(
-                "the callback doesn't name its issuer, which this issuer always does".to_owned(),
+                "the callback doesn't name its issuer, which this issuer always does: it was forged or changed on the way".to_owned(),
             )
             .into());
         }
@@ -165,7 +169,11 @@ pub(crate) async fn user(
         .await?
         .map_err(provider)?;
     let Some(id_token) = tokens.id_token.as_deref() else {
-        return Err(provider("the token endpoint sent no ID token".to_owned()).into());
+        return Err(provider(
+            "the token endpoint sent no ID token: the client must be OpenID Connect's, not OAuth's alone"
+                .to_owned(),
+        )
+        .into());
     };
     let jws = jwt::decode(id_token).map_err(invalid)?;
     let key = discovery::signing_key(&discovery, &jws)
@@ -226,7 +234,7 @@ async fn exchange(
             payload.verifier.clone().unwrap_or_default(),
         ),
     ];
-    let mut request = fetch::post(&url);
+    let mut request = fetch::post(&url).await;
     match oidc.client_auth {
         // RFC 6749 2.3.1: each form-encoded before they're joined...
         ClientAuth::ClientSecretBasic => {
@@ -240,7 +248,9 @@ async fn exchange(
     }
     Ok(fetch::json(request.form(form))
         .await
-        .map_err(|reason| format!("its token endpoint: {reason}")))
+        .map_err(|reason| {
+            format!("its token endpoint: {reason}: check the connection's client ID, secret and client_auth against its client")
+        }))
 }
 
 fn token(tokens: Tokens) -> Token {
@@ -279,6 +289,29 @@ fn groups(claims: &Map<String, Value>, claim: &str) -> Vec<String> {
 
 pub(crate) async fn check(oidc: &Oidc) -> laravel::Result<Result<(), String>> {
     discovery::check(oidc).await
+}
+
+/// The identity provider's end-session endpoint, naming the client and sending the browser on to
+/// `back`, or `back` itself when it has none.
+pub(crate) async fn logout_url(
+    connection: &Connection,
+    oidc: &Oidc,
+    back: String,
+) -> laravel::Result<String> {
+    let provider = |reason| Error::Provider {
+        connection: connection.id,
+        reason,
+    };
+    let discovery = discovery::discover(oidc, false).await?.map_err(provider)?;
+    let Some(endpoint) = discovery.end_session_endpoint else {
+        return Ok(back);
+    };
+    let mut url = Url::parse(&endpoint)
+        .map_err(|error| provider(format!("its end-session endpoint is invalid: {error}")))?;
+    url.query_pairs_mut()
+        .append_pair("client_id", &oidc.client_id)
+        .append_pair("post_logout_redirect_uri", &back);
+    Ok(url.into())
 }
 
 #[cfg(test)]

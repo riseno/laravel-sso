@@ -246,7 +246,9 @@ async fn outside_an_organization_every_call_fails_closed() {
                 Connection::find_active(connection.id).await.map(drop),
                 connection.clone().activate().await,
                 connection.clone().disable().await,
-                connection.clone().check().await,
+                connection.clone().check().await.map(drop),
+                connection.identities().await.map(drop),
+                Identity::find(1).await.map(drop),
             ];
             for (i, refused) in refusals.into_iter().enumerate() {
                 let refused = refused.expect_err("fails closed");

@@ -11,7 +11,6 @@ mod response;
 mod settings;
 
 use laravel::http::Request;
-use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel_rust_saml2_core::{
     NAMEID_UNSPECIFIED, RequestedAuthnContext, Saml2Client, Saml2ClientConfig, Saml2Error,
@@ -40,10 +39,19 @@ fn sp_entity_id(saml: &Saml, connection: &Connection, request: &Request) -> Stri
 
 /// The SAML library's service provider: this application, at its entity ID and the ACS, trusting
 /// the identity provider. Its sign-in URL passed the package's URL guard when the settings were
-/// saved, and the ACS is the callback on the request's host, as OpenID Connect's redirect URI is,
-/// so the library's own https rule, which would refuse an identity provider in development, is
-/// off.
+/// saved, so the library's own https rule, which would refuse an identity provider in
+/// development, is off. The ACS is the callback on the request's host, as OpenID Connect's
+/// redirect URI is, and the identity provider posts the assertion there: over plain http, off this
+/// machine, it would cross the network unencrypted, which only `allow_local_idps` allows.
 fn client(saml: &Saml, sp_entity_id: String, acs: String) -> Result<Saml2Client, Error> {
+    if !https_or_loopback(&acs) && !crate::service_provider::settings().allow_local_idps {
+        return Err(Error::InvalidSettings {
+            field: "acs",
+            reason: format!(
+                "the identity provider would post the assertion to {acs}, on plain http: serve the application over https, or trust the proxy that ends TLS for it with `trust_proxies`"
+            ),
+        });
+    }
     let mut sp = SpConfig::new(sp_entity_id, acs);
     // Whatever the identity provider is set up to send...
     sp.name_id_format = NAMEID_UNSPECIFIED.to_owned();
@@ -65,6 +73,19 @@ fn client(saml: &Saml, sp_entity_id: String, acs: String) -> Result<Saml2Client,
     Saml2Client::new(config).map_err(|error| misconfigured(&error))
 }
 
+/// Whether `url` is https, or on this machine, where plain http doesn't cross the network.
+fn https_or_loopback(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            || match url.host() {
+                Some(url::Host::Domain(host)) => host == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            }
+    })
+}
+
 /// The settings, refused by the SAML library though they passed `validate`.
 fn misconfigured(error: &Saml2Error) -> Error {
     Error::InvalidSettings {
@@ -73,9 +94,9 @@ fn misconfigured(error: &Saml2Error) -> Error {
     }
 }
 
-/// Checks that the identity provider has a certificate that hasn't expired, and warns when the
-/// last expires within 30 days, as `sso:check` runs it daily.
-pub(crate) fn check(connection: Uuid, saml: &Saml) -> Result<(), String> {
+/// Checks that the identity provider has a certificate that hasn't expired, with a warning when
+/// the last expires within 30 days, as `sso:check` runs it daily.
+pub(crate) fn check(saml: &Saml) -> Result<Option<String>, String> {
     let expires_at = saml.certificates_expire_at()?;
     let now = Timestamp::from(laravel::now()).as_second();
     let date = Timestamp::from_second(expires_at).map_or_else(
@@ -87,8 +108,9 @@ pub(crate) fn check(connection: Uuid, saml: &Saml) -> Result<(), String> {
             "its signing certificate expired on {date}: add the identity provider's new one to the connection"
         ));
     }
-    if expires_at - now < EXPIRY_WARNING_DAYS * 86_400 {
-        tracing::warn!(%connection, "the identity provider's signing certificate expires on {date}: add its new one to the connection");
-    }
-    Ok(())
+    Ok((expires_at - now < EXPIRY_WARNING_DAYS * 86_400).then(|| {
+        format!(
+            "its signing certificate expires on {date}: add the identity provider's new one to the connection"
+        )
+    }))
 }

@@ -20,6 +20,18 @@ pub(crate) fn organization() -> laravel::Result<i64> {
     Ok(0)
 }
 
+/// The current organization's slug, for a line that says whose a connection is: `None` without
+/// the feature.
+#[cfg(feature = "organization")]
+pub(crate) fn slug() -> Option<String> {
+    laravel_organization::Organization::current().map(|organization| organization.slug.clone())
+}
+
+#[cfg(not(feature = "organization"))]
+pub(crate) fn slug() -> Option<String> {
+    None
+}
+
 /// Whether `connection` is the current organization's: one read in another organization, or kept
 /// from before, isn't checked there, nor outside any.
 pub(crate) fn in_reach(connection: &Connection) -> laravel::Result<()> {

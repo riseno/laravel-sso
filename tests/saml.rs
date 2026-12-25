@@ -275,7 +275,11 @@ async fn a_transient_name_id_signs_no_one_in() {
     transient
         .assert_forbidden()
         .assert_see("Your account at the identity provider is missing persistent NameID.");
-    refused(&transient, "sso.missing_claim", "persistent NameID");
+    refused(
+        &transient,
+        "sso.missing_claim",
+        "sent a transient NameID, which changes at every sign-in: have it send a persistent NameID, or read the subject from an attribute that stays the same with Saml::subject_attribute(..)",
+    );
 }
 
 #[tokio::test]
@@ -513,7 +517,9 @@ async fn the_metadata_names_the_entity_id_the_acs_and_the_signing_certificate() 
         .await;
 
     let metadata = cluster.get(0, format!("/sso/{}/metadata", plain.id)).await;
-    metadata.assert_ok();
+    metadata
+        .assert_ok()
+        .assert_header("content-type", "application/samlmetadata+xml");
     for expected in [
         format!(r#"entityID="{ORIGIN}/sso/{}/metadata""#, plain.id),
         r#"AuthnRequestsSigned="false" WantAssertionsSigned="true""#.to_owned(),
@@ -561,6 +567,51 @@ async fn the_metadata_names_the_entity_id_the_acs_and_the_signing_certificate() 
     let none = cluster.get(0, format!("/sso/{}/metadata", oidc.id)).await;
     none.assert_not_found();
     refused(&none, "sso.wrong_driver", "signs in with oidc");
+}
+
+/// The identity provider posts the assertion to the ACS, so one on plain http would carry it
+/// unencrypted, off this machine: the metadata and the sign-in refuse it, as an application in
+/// development may allow.
+#[tokio::test]
+async fn an_acs_on_plain_http_is_refused_off_this_machine() {
+    let cluster = saml_cluster().await;
+    let idp = SamlIdp::new();
+    let connection = cluster.saml_connection(idp.saml()).await;
+
+    for path in ["metadata", "redirect"] {
+        let response = cluster
+            .get(
+                0,
+                format!("http://acme.example.com/sso/{}/{path}", connection.id),
+            )
+            .await;
+        response.assert_status(422);
+        refused(
+            &response,
+            "sso.invalid_settings",
+            "serve the application over https",
+        );
+    }
+    cluster
+        .get(
+            0,
+            format!("https://acme.example.com/sso/{}/metadata", connection.id),
+        )
+        .await
+        .assert_ok();
+
+    let local = cluster_with(1, |url, _| {
+        saml_application(url, SsoServiceProvider::new().allow_local_idps(true))
+    })
+    .await;
+    let connection = local.saml_connection(idp.saml()).await;
+    local
+        .get(
+            0,
+            format!("http://acme.example.com/sso/{}/metadata", connection.id),
+        )
+        .await
+        .assert_ok();
 }
 
 #[tokio::test]
@@ -704,18 +755,26 @@ async fn the_check_fails_once_every_certificate_has_expired() {
         cluster
             .on(0, async || {
                 let mut connection = Connection::create("Acme SAML", idp).await?;
-                connection.check().await?;
-                Ok(connection)
+                let warning = connection.check().await?;
+                Ok((connection, warning))
             })
             .await
     };
 
-    let checked = check(SamlIdp::new().saml()).await.unwrap();
+    let (checked, warning) = check(SamlIdp::new().saml()).await.unwrap();
     assert!(checked.tested_at.is_some());
+    assert_eq!(warning, None);
     // Expiring in two weeks only warns...
-    check(SamlIdp::valid_until(2027, 1, 18).saml())
+    let (checked, warning) = check(SamlIdp::valid_until(2027, 1, 18).saml())
         .await
         .unwrap();
+    assert!(checked.tested_at.is_some());
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "its signing certificate expires on 2027-01-18: add the identity provider's new one to the connection"
+        )
+    );
 
     let expired = SamlIdp::valid_until(2027, 1, 1);
     let failed = error(check(expired.saml()).await);

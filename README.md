@@ -117,17 +117,19 @@ connection.activate().await?;
 # Ok(()) }
 ```
 
-The identity provider needs the application's side: its entity ID, `https://{your host}/sso/{connection}/metadata` unless `.sp_entity_id(..)` names one, its ACS, which is the callback, and the certificate it signs requests with. Serve them as metadata for its admin to import:
+The identity provider needs the application's side: its entity ID, `https://{your host}/sso/{connection}/metadata` unless `.sp_entity_id(..)` names one, its ACS, which is the callback, and the certificate it signs requests with. Serve them as metadata for its admin to import, as `application/samlmetadata+xml`:
 
 ```rust,no_run
 # use laravel::prelude::*;
 # use laravel::str::Uuid;
 # use laravel_sso::Connection;
 // GET /sso/{connection}/metadata
-async fn metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<String> {
+async fn metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Response> {
     Connection::find_or_fail(id).await?.sp_metadata(&request)
 }
 ```
+
+The identity provider posts the assertion to the ACS, so the metadata and the sign-in refuse an ACS on plain http, unless it's on this machine, as `localhost` is, or `allow_local_idps` is on (`InvalidSettings`): serve the application over https, or `trust_proxies` the proxy that ends TLS.
 
 The identity provider posts its answer to the callback from its own site, with no CSRF token, so take the callback's path out of the framework's CSRF check, and route the POST:
 
@@ -140,7 +142,7 @@ Application::configure().with_middleware(|middleware, _| {
 });
 ```
 
-- **The subject** is the attribute `subject_attribute` names, or else the NameID. A transient NameID changes at every sign-in, so it signs no one in (`MissingClaim`).
+- **The subject** is the attribute `subject_attribute` names, or else the NameID. A transient NameID changes at every sign-in, so it signs no one in (`MissingClaim`): have the identity provider send a persistent one, or name an attribute that stays the same.
 - **The email, name and groups** come from the attributes `email_attribute`, `name_attribute` and `groups_attribute` name, or else from those identity providers usually send, such as `email`, `mail` and `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`, matched by `Name` or `FriendlyName` in any case. An `emailAddress` NameID is the email too. A named subject or email attribute is required.
 - **The email counts as verified** only with `.trust_emails(true)`, for an identity provider where people can't set their own address, as in a company directory. SAML can't say an address was checked, and one that lets people sign up, such as Keycloak or Auth0, asserts whatever they typed, so otherwise `verified_email()` is `None` and the address is in `user.email` alone.
 - `user.raw` has the NameID, its format, the session index and every attribute; `user.token` is `None`.
@@ -180,6 +182,19 @@ async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result
 - The callback path is `/sso/{connection}/callback` unless `SsoServiceProvider::new().callback_path(..)` sets another. Its URL is on the host the sign-in started at.
 - An Inertia visit gets a `409` with `X-Inertia-Location`, so the browser leaves the single-page app.
 
+Signing someone out of the application leaves them signed in at the identity provider, which would sign them in again without asking. `logout_url` sends them through its end-session endpoint (OpenID Connect's RP-initiated logout), and back to the path you give, which you register at the identity provider as a post-logout redirect URI:
+
+```rust,no_run
+# use laravel::prelude::*;
+# use laravel_sso::Connection;
+# async fn logout(connection: Connection, request: Request) -> laravel::Result<Redirect> {
+// POST /logout, once you've signed them out of the application
+Ok(Redirect::to(connection.logout_url(&request, "/login").await?))
+# }
+```
+
+An identity provider without one, as SAML's are here, gives the path back at once. An Inertia app answers with `inertia::location(url)`, as the URL is another site's.
+
 ## Link people
 
 `user.id` is who signed in at that connection, which stays the same when their email changes. Link it to your own model, of any kind and with any key, and find the model again at the next sign-in:
@@ -210,8 +225,9 @@ let member = match Identity::linked(&user, Member::query()).await? {
 ```
 
 - `linked` reads the model with the query it's given: `Member::scoped()` for a laravel-organization `#[belongs_to_organization]` model, `User::query()` for one that isn't. A link to a model out of the query's reach, such as a suspended member's, finds no one, and linking that person to another model is `IdentityTaken`.
+- **A model deleted since** finds no one too, but its link doesn't hold the person: `link` moves it to the model you make for them, as someone who left and comes back is a new member.
 - Find a member by email only by `verified_email()`, and only in the organization's own domains: another organization's admin could send any address.
-- `member.sso_identities()` lists a model's links, with the email and claims of each one's last sign-in, for an account page, and `identity.unlink()` removes one.
+- `member.sso_identities()` lists a model's links, with the email and claims of each one's last sign-in, for an account page, and `identity.unlink()` removes one. For the admin's pages, `connection.identities()` lists a connection's links whoever they're to, and `Identity::find(id)` finds one.
 
 ## Change or delete a connection
 
@@ -221,14 +237,14 @@ let member = match Identity::linked(&user, Member::query()).await? {
 connection.update(Oidc::new("https://acme.okta.com/oauth2/default", "0oa1b2c3d4", "")).await?;
 connection.check().await?;                          // untested again after an update
 connection.rename("Okta (EU)").await?;
-connection.disable().await?;                        // no one signs in with it until it's activated
+connection.disable().await?;                        // no one signs in with it until it's activated, and its sign-ins under way are void
 let buttons = Connection::active().await?;          // the sign-in page's; Connection::all() for the admin's
 connection.delete().await?;                         // with its sign-ins under way and its links to people
 # Ok(()) }
 ```
 
 - **An edit form doesn't show what's secret,** so `update` keeps the stored client secret when the new one is empty, at the same issuer: another issuer needs it again (`InvalidSettings`), as the next sign-in would send it there. A SAML connection keeps its request-signing key and certificate, which the identity provider has.
-- **A sign-in under way** at an issuer or entity ID the connection no longer names fails at its callback, as does one at a connection disabled since, however the application read the connection.
+- **A sign-in under way** at an issuer or entity ID the connection no longer names fails at its callback, as does one at a connection disabled since, however the application read the connection, and once it's active again too.
 - **Links to people stay** while the subjects are the same identity provider's: a new client, certificate or attribute for their names keeps them. Another issuer or entity ID, another protocol, or a SAML subject read from another attribute deletes them, since `dana` there needn't be `dana` here, and people link again as they sign in.
 
 ## What's checked
@@ -261,7 +277,7 @@ cargo run -- sso:prune                              # hourly: sign-ins never fin
 cargo run -- sso:check [--connection <id>]          # daily: every active connection's check
 ```
 
-- `sso:check` runs `Connection::check` on each active connection, or on the one `--connection` names whatever its status. It logs each failure with `tracing::warn!`, and a SAML certificate's expiry 30 days ahead, and fails when any check did, so the scheduler's `ScheduledTaskFailed` can alert you.
+- `sso:check` runs `Connection::check` on each active connection, or on the one `--connection` names whatever its status. It prints each failure, and each warning, as a SAML certificate's expiry 30 days ahead, naming the organization, the connection and its ID, as `acme: Okta (01a2..): its signing certificate expires on 2027-01-14: ..`, then `Connections checked: 3. Failed: 0. Warnings: 1.`, and logs them with `tracing::warn!`. It fails when any check did, so the scheduler's `ScheduledTaskFailed` can alert you.
 - With the `organization` feature, both run in each organization, in its own database when it has one, or in the one `--organization <slug>` names.
 
 ## When a call is refused
@@ -272,7 +288,7 @@ A refusal is a `laravel_sso::Error` inside the `laravel::Error` the call returns
 { "message": "The sign-in has expired. Please try again.", "code": "sso.invalid_state" }
 ```
 
-With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed and what to do; `error.hint()` gives it too, and `LoginFailed` is dispatched with the code. A page never shows it, in debug mode either.
+With `APP_DEBUG` on, the body also has a `"hint"` that says which check failed and what to do; `error.hint()` gives it too, and `LoginFailed` is dispatched with the code. A page never shows it, in debug mode either. The message of a sign-in's refusal never says why, as a visitor may see it; those of the admin's calls do, as the admin has to fix it: `InvalidSettings` and `CheckFailed` say which setting or check, with the identity provider's answer, and `UnsafeUrl` what an address needs.
 
 A sign-in page usually answers a refusal itself, sending the visitor back to try again:
 
@@ -334,7 +350,16 @@ pub fn routes(route: &mut Router) {
 - **Each tenant's host gets its own callback:** its URL is on the host the sign-in started at, as `https://acme.example.com/sso/{connection}/callback`, so register that one at the identity provider. The framework's `TrustHosts` refuses a host the application isn't served at, which would otherwise name the URL: it trusts `APP_URL`'s host and its subdomains, so add custom domains with `middleware.trust_hosts([..])`. Behind a load balancer, `trust_proxies` it, or its `X-Forwarded-Host` and `X-Forwarded-Proto` are dropped.
 - **Members sign in with laravel-organization's `MemberAuth`** once the identity provider says who they are: `Identity::linked(&user, Member::scoped())`, or else find the member by their verified email in the organization's own domains, or make them, and link them; then `auth.login(&member)?`. The session is bound to the organization, so it's refused at another's member routes.
 - **Row-level security** on PostgreSQL: the tables are scoped models', so turn it on for them in a migration of yours, as `laravel_sso::TABLES` shows, and put `row_level_security()` on laravel-organization's provider. Answer a refused sign-in with a response, as [When a call is refused](#when-a-call-is-refused) shows.
-- **A database for each organization:** add `laravel_sso::migrations()` to `DatabasePerOrganization`'s, and each organization's connections and sign-ins are in its own database. The provider makes the tables in the central database too, where they stay empty.
+- **A database for each organization:** add `laravel_sso::migrations()` to `DatabasePerOrganization`'s, beside your own, and each organization's connections and sign-ins are in its own database. Each `.migrations(..)` adds to those before. The provider makes the tables in the central database too, where they stay empty.
+
+  ```rust,no_run
+  # #[cfg(feature = "organization")]
+  # fn example(tenant_migrations: fn() -> laravel::db::Migrations) {
+  let isolation = laravel_organization::DatabasePerOrganization::new()
+      .migrations(tenant_migrations())                // your members and the rest
+      .migrations(laravel_sso::migrations());         // and the sso_* tables
+  # }
+  ```
 - **Exports and purges** need nothing of yours: `acme.export()` has Acme's rows of the package's tables, the settings that aren't secret among them, and not the client secrets, the signing keys or what a sign-in under way is checked against; `acme.purge()` deletes them.
 
 ## Many servers
@@ -349,7 +374,7 @@ pub fn routes(route: &mut Router) {
 
 ## Not supported yet
 
-- Single logout: OpenID Connect's front- and back-channel logout and SAML's SLO. The session is the application's.
+- Single logout beyond `logout_url`: OpenID Connect's front- and back-channel logout and SAML's SLO. The session is the application's.
 - SCIM provisioning: people are made just in time, at their first sign-in.
 - IdP-initiated SAML: an unsolicited response has no sign-in to answer, so it's refused.
 - Encrypted SAML assertions and NameIDs, refused with `InvalidResponse`: turn encryption off for the application at the identity provider. AuthnRequests go over HTTP-Redirect alone, and responses come over HTTP-POST alone.

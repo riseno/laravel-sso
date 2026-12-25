@@ -16,6 +16,7 @@ use crate::events::{
     ConnectionActivated, ConnectionCreated, ConnectionDisabled, LoginFailed, LoginSucceeded,
 };
 use crate::integrations::organization::{in_reach, organization};
+use crate::models::login::LoginRow;
 use crate::{Error, Oidc, Saml, SsoUser, oidc, saml};
 
 /// The protocol a connection signs people in with.
@@ -326,13 +327,18 @@ impl Connection {
         .await
     }
 
-    /// Stops people signing in with it. Their sign-ins under way fail at the callback.
+    /// Stops people signing in with it. Their sign-ins under way fail at the callback, once it's
+    /// activated again too.
     ///
     /// # Errors
     ///
     /// [`Error::ConnectionNotFound`] once it's deleted, and the database's.
     pub async fn disable(&mut self) -> laravel::Result<()> {
         self.set_status(Status::Disabled).await?;
+        LoginRow::in_organization()?
+            .filter(LoginRow::connection_id.eq(self.id))
+            .delete()
+            .await?;
         ConnectionDisabled {
             organization_id: self.organization_id,
             connection_id: self.id,
@@ -368,33 +374,68 @@ impl Connection {
     /// Checks that the identity provider can sign people in, as a "Test connection" button
     /// does: for OpenID Connect, its discovery document names the issuer and its endpoints are
     /// safe to call, and it publishes a signing key, fetched afresh; for SAML, one of its
-    /// certificates hasn't expired, with a `tracing` warning when the last expires within 30
-    /// days. One that passes is kept as [`tested_at`](Self::tested_at).
+    /// certificates hasn't expired. One that passes is kept as [`tested_at`](Self::tested_at),
+    /// with a warning of what to do soon: a SAML connection's last certificate expiring within
+    /// 30 days.
+    ///
+    /// ```no_run
+    /// # async fn example(mut connection: laravel_sso::Connection) -> laravel::Result<()> {
+    /// if let Some(warning) = connection.check().await? {
+    ///     println!("It works, but {warning}");
+    /// }
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
     ///
     /// [`Error::CheckFailed`] saying what's wrong, [`Error::ConnectionNotFound`] for another
     /// organization's, and the database's.
-    pub async fn check(&mut self) -> laravel::Result<()> {
+    pub async fn check(&mut self) -> laravel::Result<Option<String>> {
         in_reach(self)?;
         let checked = match &self.settings {
-            Settings::Oidc(settings) => oidc::check(settings).await?,
-            Settings::Saml(settings) => saml::check(self.id, settings),
+            Settings::Oidc(settings) => oidc::check(settings).await?.map(|()| None),
+            Settings::Saml(settings) => saml::check(settings),
         };
-        if let Err(reason) = checked {
-            return Err(Error::CheckFailed {
-                connection: self.id,
-                reason,
-            }
-            .into());
-        }
+        let warning = checked.map_err(|reason| Error::CheckFailed {
+            connection: self.id,
+            reason,
+        })?;
         let now = Timestamp::from(laravel::now());
         update!(ConnectionRow::in_organization()?.filter(ConnectionRow::id.eq(self.id)) {
             tested_at: Some(now),
         })
         .await?;
         self.tested_at = Some(now);
-        Ok(())
+        Ok(warning)
+    }
+
+    /// Where to send the browser once the application has signed them out, so they're signed out
+    /// at the identity provider too: OpenID Connect's end-session endpoint (RP-initiated logout),
+    /// which sends them on to `back`, or `back` itself where the identity provider has none, as
+    /// for SAML. `back` is a path on this site, such as `/login`, or a URL: register it at the
+    /// identity provider as a post-logout redirect URI.
+    ///
+    /// ```no_run
+    /// use laravel::http::{Redirect, Request};
+    ///
+    /// # async fn example(connection: laravel_sso::Connection, request: Request) -> laravel::Result<Redirect> {
+    /// // Signed out of the application, then of the identity provider...
+    /// Ok(Redirect::to(connection.logout_url(&request, "/login").await?))
+    /// # }
+    /// ```
+    ///
+    /// An Inertia visit can't follow a redirect to another site, so answer one with
+    /// `inertia::location(url)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`] when the identity provider's discovery document can't be fetched.
+    pub async fn logout_url(&self, request: &Request, back: &str) -> laravel::Result<String> {
+        let back = url::Url::parse(&request.origin())?.join(back)?.to_string();
+        match &self.settings {
+            Settings::Oidc(settings) => oidc::logout_url(self, settings, back).await,
+            Settings::Saml(_) => Ok(back),
+        }
     }
 
     /// Sends the browser to the identity provider to sign in, from the redirect route. The

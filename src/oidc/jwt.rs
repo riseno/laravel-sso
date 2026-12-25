@@ -38,7 +38,10 @@ pub(crate) fn decode(token: &str) -> Result<Jws, String> {
     let (Some(header), Some(claims), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err("it isn't a signed JWT of three parts".to_owned());
+        return Err(
+            "it isn't a signed JWT of three parts: turn off ID token encryption at the identity provider"
+                .to_owned(),
+        );
     };
     let decode = |part: &str| {
         URL_SAFE_NO_PAD
@@ -52,7 +55,10 @@ pub(crate) fn decode(token: &str) -> Result<Jws, String> {
         return Err("its header has `crit` extensions".to_owned());
     }
     if !ALGORITHMS.contains(&header.alg.as_str()) {
-        return Err(format!("its algorithm `{}` isn't accepted", header.alg));
+        return Err(format!(
+            "its algorithm `{}` isn't accepted: have the identity provider sign ID tokens with RS256, PS256 or ES256",
+            header.alg
+        ));
     }
     let Ok(Value::Object(claims)) = serde_json::from_slice(&decode(claims)?) else {
         return Err("its claims aren't a JSON object".to_owned());
@@ -113,7 +119,10 @@ impl Jws {
                 UnparsedPublicKey::new(algorithm, point).verify(message, &self.signature)
             }
         };
-        checked.map_err(|_| "its signature doesn't match the issuer's key".to_owned())
+        checked.map_err(|_| {
+            "its signature doesn't match the issuer's key: it was forged or changed on the way"
+                .to_owned()
+        })
     }
 }
 

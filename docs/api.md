@@ -9,7 +9,7 @@ Every public item, by type. `M` is any model that implements `HasSsoIdentities`.
 | `SsoServiceProvider::new()` | Registers the `sso_*` migrations, `sso:prune` hourly and `sso:check` daily, and the JSON body of an [`Error`](#error) |
 | `.allow_local_idps(bool)` | Lets identity providers be on `localhost`, a private network or plain http, for development; off by default |
 | `.callback_path(path)` | The callback's path, `{connection}` its ID: `/sso/{connection}/callback` unless set. It's OpenID Connect's redirect URI and SAML's ACS, on the request's host |
-| `migrations()` | The package's migrations, for `DatabasePerOrganization::migrations(..)` with the `organization` feature |
+| `migrations()` | The package's migrations, for `DatabasePerOrganization::new().migrations(tenant_migrations()).migrations(laravel_sso::migrations())` with the `organization` feature: each `.migrations(..)` adds to those before |
 | `TABLES` | `["sso_connections", "sso_logins", "sso_replays", "sso_identities"]`, for a migration of yours, such as one that runs `laravel_organization::rls::enable` on each |
 | `prelude::*` | `Connection`, `Error`, `HasSsoIdentities`, `Identity`, `Oidc`, `Saml`, `SsoServiceProvider`, `SsoUser` |
 
@@ -26,17 +26,19 @@ One identity provider for one organization, stored in `sso_connections`. Fields:
 | `Connection::all()` | `Vec<Connection>` in the current organization, the oldest first |
 | `Connection::active()` | The active ones, the oldest first: the sign-in page's buttons |
 | `driver()` | `Driver` |
-| `check()` | Checks the identity provider can sign people in, and stamps `tested_at`. OpenID Connect: a fresh discovery document that names the issuer exactly, safe endpoints, and a published signing key. SAML: a certificate that hasn't expired, with a `tracing` warning when the last expires within 30 days. `Error::CheckFailed { reason }` |
+| `check()` | `Option<String>`: checks the identity provider can sign people in, and stamps `tested_at`. OpenID Connect: a fresh discovery document that names the issuer exactly, safe endpoints, and a published signing key. SAML: a certificate that hasn't expired. A warning of what to do soon when it passes, as when the last SAML certificate expires within 30 days, with what to do. `Error::CheckFailed { reason }` |
 | `activate()` | `Draft` or `Disabled` to `Active`, stamping `activated_at`. `ConnectionActivated` |
-| `disable()` | To `Disabled`: sign-ins under way fail at the callback. `ConnectionDisabled` |
+| `disable()` | To `Disabled`, deleting its sign-ins under way, so they fail at the callback, once it's activated again too. `ConnectionDisabled` |
 | `update(settings)` | New settings, validated as `create`'s, maybe another driver. An empty OpenID Connect secret keeps the stored one at the same issuer, and is `Error::InvalidSettings` at another; a SAML connection keeps its request-signing key and certificate. It keeps the status, sets `tested_at` to `None`, and reads the row back into `self`. It keeps the links to people while the subjects are the same identity provider's, and deletes them with another issuer or entity ID, another driver, or another SAML `subject_attribute`. A sign-in under way at an issuer or entity ID it no longer names fails at the callback. `ConnectionUpdated` |
 | `rename(name)` | A new name, 1 to 255 characters. `ConnectionUpdated` |
 | `delete(self)` | Deletes it, with its sign-ins under way, its SAML assertions and its links to people, by the tables' foreign keys. `ConnectionDeleted` |
 | `redirect(&request)` | [`PendingRedirect`](#pendingredirect); await it for the `Redirect` to the identity provider |
 | `user(&request)` | [`SsoUser`](#ssouser): the callback's user, checked against the sign-in this browser started and verified, once. `LoginSucceeded`, or `LoginFailed` with the refusal's code, which is also logged with `tracing::warn!` and its hint, on one line |
-| `sp_metadata(&request)` | `String`: the application's SAML metadata, its entity ID, its ACS and the certificate it signs requests with, for the identity provider's admin. `Error::WrongDriver` for OpenID Connect |
+| `sp_metadata(&request)` | `Response`: the application's SAML metadata as `application/samlmetadata+xml`, its entity ID, its ACS and the certificate it signs requests with, for the identity provider's admin. `Error::WrongDriver` for OpenID Connect, and `Error::InvalidSettings { field: "acs" }` for an ACS on plain http off this machine (not `localhost` or a loopback address) unless `allow_local_idps`, as the SAML redirect refuses it too |
+| `logout_url(&request, back)` | `String`: where to send the browser once the application has signed them out. OpenID Connect: the discovery document's `end_session_endpoint` with `client_id` and `post_logout_redirect_uri`, `back` made absolute on the request's host (RP-Initiated Logout 1.0). `back` itself for an identity provider without one, and for SAML. `Error::Provider` when discovery fails |
+| `identities()` | `Vec<Identity>`: its links to people, the oldest first, whoever they're linked to, for the admin's pages |
 
-Each call works in the current organization alone. A connection held from another, or outside any, is `Error::ConnectionNotFound` to `activate`, `disable`, `check`, `update`, `rename`, `delete`, `redirect` and `user`. So is one that isn't active, as the database has it, to `redirect` and `user`, however it was read.
+Each call works in the current organization alone. A connection held from another, or outside any, is `Error::ConnectionNotFound` to `activate`, `disable`, `check`, `update`, `rename`, `delete`, `identities`, `redirect` and `user`. So is one that isn't active, as the database has it, to `redirect` and `user`, however it was read.
 
 ### `Settings`, `Driver` and `Status`
 
@@ -66,7 +68,7 @@ An OpenID Connect identity provider. Its endpoints and keys come from `{issuer}/
 | `.groups_claim(claim)` | The ID token's claim with the user's groups: a list of names, an object whose keys are the names (ZITADEL's roles) or one name |
 | `.client_auth(ClientAuth)` | `ClientSecretBasic` (the default), the ID and secret form-encoded in an `Authorization: Basic` header (RFC 6749 2.3.1), or `ClientSecretPost`, in the form |
 
-`create` refuses an issuer that isn't https on the public internet (`UnsafeUrl`), one with a query or fragment, a client ID that's empty or over 255 characters, an empty secret, a scope with a space, and an empty groups claim (`InvalidSettings`).
+`create` refuses an issuer that isn't https, has a user name or password, or is an IP address off the public internet (`UnsafeUrl`), one with a query or fragment, a client ID that's empty or over 255 characters, an empty secret, a scope with a space, and an empty groups claim (`InvalidSettings`). A host name is checked as it resolves, at each fetch, as names move: `https://localhost/realms/acme` saves, and `check()` fails on it (`CheckFailed`, "localhost isn't a name on the public internet"). The discovery document's endpoints, `end_session_endpoint` among them, are checked the same way.
 
 ## `Saml`
 
@@ -115,7 +117,8 @@ A link in `sso_identities` from a connection's subject to one of the application
 | --- | --- |
 | `impl HasSsoIdentities for M {}` | Makes any `#[model]` linkable, with an `i64`, `u64`, `Uuid` or `String` key |
 | `Identity::linked(&user, query)` | `Option<M>`: the model the user is linked to, read with `query`, `M::scoped()` for a `#[belongs_to_organization]` model or `M::query()` for another. It stamps `last_login_at`, `email` and `claims`. `None` when they aren't linked, or are linked to another kind of model, or to one that's gone or out of the query's reach. Only the model whose key is exactly `user_id` |
-| `Identity::link(&user, &model)` | `Identity`: the link, made once on any server. Linking them to the same model again does nothing; to another is `Error::IdentityTaken` (`409`); a user of another organization's connection is `Error::ConnectionNotFound` |
+| `Identity::link(&user, &model)` | `Identity`: the link, made once on any server. Linking them to the same model again does nothing. A link to a model of the same kind that's gone, whose row is deleted, moves to `model`; one to another model that's there, out of `linked`'s query's reach or not, or to another kind of model, is `Error::IdentityTaken` (`409`); a user of another organization's connection is `Error::ConnectionNotFound` |
+| `Identity::find(id)` | `Option<Identity>`: the link with this ID in the current organization |
 | `identity.unlink()` | Deletes the link: their next sign-in finds no one |
 | `model.sso_identities()` | `Vec<Identity>`: its links in the current organization, the oldest first |
 
@@ -138,13 +141,13 @@ In `laravel_sso::events`. Each is `Event + Queueable`, runs its listeners as it'
 | Command | Schedule | What it does |
 | --- | --- | --- |
 | `sso:prune` | Hourly | Deletes the sign-ins past their 10 minutes and the assertions past their `NotOnOrAfter`, and prints `Sign-ins pruned: n. Assertions pruned: m.` |
-| `sso:check [--connection <id>]` | Daily | Runs `Connection::check` on each active connection, or on the one named, whatever its status. Each failure goes to stderr and `tracing::warn!`, and any failure exits non-zero, for `ScheduledTaskFailed` |
+| `sso:check [--connection <id>]` | Daily | Runs `Connection::check` on each active connection, or on the one named, whatever its status. Each failure and each warning goes to stderr, as `acme: Okta (01a2..): <reason>` (the organization's slug with the feature, the name and the ID), and to `tracing::warn!`, then `Connections checked: n. Failed: f. Warnings: w.`; any failure exits non-zero, for `ScheduledTaskFailed`, and a warning alone doesn't |
 
 With the `organization` feature, both run in each organization through `Organization::execute`, in its own database when it has one, or in the one `--organization <slug>` names. Neither uses `on_one_runner`, which needs a shared cache store with locks: both are safe to run on every server.
 
 ## Error
 
-`laravel_sso::Error`, `#[non_exhaustive]`, `Clone + PartialEq`. `Display` is a short message a visitor may see, which never says which check failed.
+`laravel_sso::Error`, `#[non_exhaustive]`, `Clone + PartialEq`. `Display` is a short message. A sign-in's refusal, which a visitor may see, never says which check failed. The admin's calls' errors say what to fix: `InvalidSettings` and `CheckFailed` carry their reason, the identity provider's answer among it (its status and OAuth `error`, never a secret), with `APP_DEBUG` off too, and `UnsafeUrl` says what an address needs: "Use the identity provider's https address on the public internet, without a user name or password."
 
 | Variant | Status | Code | When |
 | --- | --- | --- | --- |
@@ -166,7 +169,7 @@ With the `organization` feature, both run in each organization through `Organiza
 | --- | --- |
 | `Error::from_laravel(&error)` | `Option<&Error>` inside a `laravel::Error` |
 | `code()` | `&'static str`, stable |
-| `hint()` | `String`: which check failed and what to do, for logs; in the JSON body as `"hint"` only while `APP_DEBUG` is on, and never on a page |
+| `hint()` | `String`: which check failed and what to do next, for logs; in the JSON body as `"hint"` only while `APP_DEBUG` is on, and never on a page |
 
 A JSON request gets `{"message", "code"}`, and `"hint"` in debug mode.
 

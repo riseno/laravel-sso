@@ -7,6 +7,14 @@ use common::*;
 use laravel::testing::prelude::*;
 use laravel_sso::prelude::*;
 
+/// How `sso:check` names a connection: in its organization, with the feature.
+fn named(name: &str, connection: &Connection) -> String {
+    #[cfg(feature = "organization")]
+    return format!("acme: {name} ({})", connection.id);
+    #[cfg(not(feature = "organization"))]
+    format!("{name} ({})", connection.id)
+}
+
 #[tokio::test]
 async fn sso_prune_deletes_what_expired_in_every_organization() {
     let cluster = cluster().await;
@@ -119,10 +127,11 @@ async fn sso_check_checks_every_active_connection_and_reports_the_failures() {
         .await
         .assert_failed()
         .assert_error_output_contains(&format!(
-            "Gone IdP: Connection {} failed its check",
-            gone.id
+            "{}: its discovery document at https://gone.example.com/.well-known/openid-configuration",
+            named("Gone IdP", &gone)
         ))
-        .assert_error_output_contains("Connections checked: 2. Failed: 1.")
+        .assert_error_output_contains("check the issuer")
+        .assert_error_output_contains("Connections checked: 2. Failed: 1. Warnings: 0.")
         .assert_error_output_contains("1 of 2 connections failed their check.")
         .assert_error_output_missing("Draft IdP");
     assert_eq!(tested_at(&working).await, Some(NOW.parse().unwrap()));
@@ -135,13 +144,13 @@ async fn sso_check_checks_every_active_connection_and_reports_the_failures() {
         .command(&format!("sso:check --connection {}", working.id))
         .await
         .assert_successful()
-        .assert_error_output_contains("Connections checked: 1. Failed: 0.");
+        .assert_error_output_contains("Connections checked: 1. Failed: 0. Warnings: 0.");
     cluster
         .app()
         .command(&format!("sso:check --connection {}", draft.id))
         .await
         .assert_failed()
-        .assert_error_output_contains("Draft IdP: Connection");
+        .assert_error_output_contains(&named("Draft IdP", &draft));
     let unknown = laravel::str::uuid7();
     cluster
         .app()
@@ -178,6 +187,9 @@ async fn sso_check_checks_saml_and_openid_connect_connections_alike() {
     let expired = cluster
         .saml_connection(SamlIdp::valid_until(2027, 1, 1).saml())
         .await;
+    let expiring = cluster
+        .saml_connection(SamlIdp::valid_until(2027, 1, 18).saml())
+        .await;
 
     cluster
         .app()
@@ -185,10 +197,14 @@ async fn sso_check_checks_saml_and_openid_connect_connections_alike() {
         .await
         .assert_failed()
         .assert_error_output_contains(&format!(
-            "Acme SAML: Connection {} failed its check: its signing certificate expired on 2027-01-01",
-            expired.id
+            "{}: its signing certificate expired on 2027-01-01: add the identity provider's new one to the connection",
+            named("Acme SAML", &expired)
         ))
-        .assert_error_output_contains("Connections checked: 3. Failed: 1.");
+        .assert_error_output_contains(&format!(
+            "{}: its signing certificate expires on 2027-01-18: add the identity provider's new one to the connection",
+            named("Acme SAML", &expiring)
+        ))
+        .assert_error_output_contains("Connections checked: 4. Failed: 1. Warnings: 1.");
     let tested = cluster
         .on(0, async || {
             let mut tested = Vec::new();

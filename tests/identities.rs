@@ -326,3 +326,77 @@ async fn openid_connect_links_go_with_the_issuer_alone() {
         .unwrap();
     assert_eq!(links().await, 0);
 }
+
+/// Someone whose user was deleted signs in again and is made a new one: their link to the user
+/// that's gone moves to the new one, as a link to a user who's still there, out of the query's
+/// reach, doesn't.
+#[tokio::test]
+async fn a_link_to_a_user_that_s_gone_moves_to_their_new_one() {
+    let cluster = identity_cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let connection = cluster.connection(&idp).await;
+    let sso = cluster.sso_user(&connection, &idp).await;
+    let (dana, again, fox) = cluster
+        .app()
+        .scope(async || (user("Dana").await, user("Dana").await, user("Fox").await))
+        .await;
+
+    cluster
+        .on(0, async || {
+            Identity::link(&sso, &dana).await?;
+            dana.delete().await?;
+            assert!(Identity::linked(&sso, User::query()).await?.is_none());
+            let moved = Identity::link(&sso, &again).await?;
+            assert_eq!(moved.user_id, again.id.to_string());
+            let found = Identity::linked(&sso, User::query()).await?;
+            assert_eq!(found.map(|user| user.id), Some(again.id));
+
+            let others = User::query().filter(User::name.eq("Fox"));
+            assert!(Identity::linked(&sso, others).await?.is_none());
+            assert!(matches!(
+                error(Identity::link(&sso, &fox).await),
+                Error::IdentityTaken { .. }
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// An admin finds a connection's links, whoever they're to, and removes one.
+#[tokio::test]
+async fn a_connection_s_links_are_listed_found_and_unlinked() {
+    let cluster = identity_cluster().await;
+    let idp = Idp::new();
+    let _http = cluster.app().scope(async || idp.fake()).await;
+    let (connection, other) = (
+        cluster.connection(&idp).await,
+        cluster.connection(&idp).await,
+    );
+    let sso = cluster.sso_user(&connection, &idp).await;
+    let elsewhere = cluster.sso_user(&other, &idp).await;
+    let (dana, fox) = cluster
+        .app()
+        .scope(async || (user("Dana").await, user("Fox").await))
+        .await;
+
+    cluster
+        .on(0, async || {
+            let identity = Identity::link(&sso, &dana).await?;
+            Identity::link(&elsewhere, &fox).await?;
+            assert_eq!(
+                connection.identities().await?,
+                std::slice::from_ref(&identity)
+            );
+            assert_eq!(Identity::find(identity.id).await?, Some(identity.clone()));
+
+            Identity::find(identity.id).await?.unwrap().unlink().await?;
+            assert_eq!(Identity::find(identity.id).await?, None);
+            assert!(connection.identities().await?.is_empty());
+            assert_eq!(other.identities().await?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

@@ -5,18 +5,20 @@ use laravel::http::Json;
 use serde_json::json;
 
 use crate::Error;
+use crate::support::fetch::IdpClient;
 
 laravel::db::migrations!(fn package_migrations = "database/migrations");
 
 /// The package's migrations, the `sso_*` tables, which the provider registers. With
 /// laravel-organization's database for each organization, add them to each organization's too,
-/// where its connections are:
+/// where its connections are, beside the application's own: each `.migrations(..)` adds to those
+/// before.
 ///
 /// ```no_run
 /// # #[cfg(feature = "organization")]
-/// # fn example(tenant_migrations: laravel::db::Migrations) {
+/// # fn example(tenant_migrations: fn() -> laravel::db::Migrations) {
 /// let isolation = laravel_organization::DatabasePerOrganization::new()
-///     .migrations(tenant_migrations)
+///     .migrations(tenant_migrations())
 ///     .migrations(laravel_sso::migrations());
 /// # }
 /// ```
@@ -87,6 +89,7 @@ impl ServiceProvider for SsoServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(package_migrations());
+        app.instance(IdpClient::new(self.settings.allow_local_idps));
         crate::console::register(app);
         // The short message and the code for a client, the hint for the developer alone...
         app.errors().render(|error: &Error, request, status| {

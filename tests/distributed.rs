@@ -218,3 +218,69 @@ async fn with_a_shared_cache_the_servers_fetch_the_keys_once_a_minute_between_th
     }
     assert_eq!(sent(&fakes, "/jwks"), 3);
 }
+
+/// Each application keeps its own connections to identity providers, as a connection is driven by
+/// the runtime that opened it: of two applications in one process, as tests in parallel are, each
+/// on its own runtime, neither sends a request over the other's, which fails as that runtime stops.
+#[test]
+fn each_application_keeps_its_own_connections_to_identity_providers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+
+    // An identity provider that keeps each connection open, and is slow to answer on one it
+    // answered before...
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/metadata", listener.local_addr().unwrap());
+    let metadata = SamlIdp::new().metadata();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, metadata) = (stream.unwrap(), metadata.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut answered) = (String::new(), 0);
+                while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                    if line == "\r\n" {
+                        std::thread::sleep(Duration::from_secs(answered));
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                            metadata.len()
+                        );
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(metadata.as_bytes()).unwrap();
+                        answered += 1;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    let fetch = |runtime: &tokio::runtime::Runtime| {
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(SsoServiceProvider::new().allow_local_idps(true));
+            })
+            .create();
+        runtime.block_on(app.scope(async || Saml::from_metadata_url(&url).await.map(drop)))
+    };
+
+    // The first test's runtime goes on driving its connections, as while its test runs...
+    let first = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    fetch(&first).unwrap();
+    // ...and stops as it ends, while the second test fetches.
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+    });
+    let second = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fetched = fetch(&second);
+    ending.join().unwrap();
+    fetched.expect("fetched over the second application's own connection");
+}
