@@ -6,6 +6,7 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::Error;
+use crate::integrations;
 use crate::support::token;
 
 /// A row of `sso_replays`.
@@ -44,7 +45,10 @@ pub(crate) async fn claim(
     })
     .await;
     match used {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            integrations::organization::keep_writes();
+            Ok(())
+        }
         Err(error) if laravel::db::is_unique_violation(&error) => {
             Err(Error::Replayed { connection }.into())
         }

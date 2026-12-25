@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-Unreleased, for `laravel-rust` 0.5.0 and laravel-organization 0.5.
+Released on 2026-12-25, for `laravel-rust` 0.5.0 and laravel-organization 0.5.3.
 
 The first version: single sign-on that each tenant sets up at runtime, on SQLite, PostgreSQL and MySQL. The [README](README.md) shows each part and [docs/api.md](docs/api.md) lists every item.
 
@@ -18,4 +18,4 @@ The first version: single sign-on that each tenant sets up at runtime, on SQLite
 - Refusals as `laravel_sso::Error`, each with its status, a short message, a stable `code()` and a developer's `hint()` that says what to do next, rendered as JSON by the provider, the hint while `APP_DEBUG` is on alone.
 - The `organization` feature: connections, sign-ins, assertions and links per laravel-organization organization, failing closed outside one and refusing a connection held from another, behind its guard and row-level security (`TABLES`), with a database for each organization (`migrations()`), its exports and purges, and `MemberAuth` after a sign-in.
 - Each application has its own HTTP client for identity providers, so tests in parallel, each with its own runtime, don't share connections.
-- Many servers: a sign-in started at one finishes at another, and a callback, a SAML response or an assertion raced on three signs in once, tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+- Many servers: a sign-in started at one finishes at another, and a callback, a SAML response or an assertion raced on three signs in once, tested on SQLite, PostgreSQL 16 and MySQL 8.4. Under laravel-organization's `row_level_security()` a claimed sign-in and a replay row stay when the request then fails (`rls::commit_even_on_error()`), so a callback works once whatever the handler does next.

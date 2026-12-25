@@ -43,3 +43,13 @@ pub(crate) fn in_reach(connection: &Connection) -> laravel::Result<()> {
     }
     Ok(())
 }
+
+/// Keeps a claimed sign-in and a replay row when the request then fails, which row-level security
+/// rolls back otherwise: the request's writes stand, so a callback and an assertion work once.
+#[cfg(feature = "organization")]
+pub(crate) fn keep_writes() {
+    laravel_organization::rls::commit_even_on_error();
+}
+
+#[cfg(not(feature = "organization"))]
+pub(crate) fn keep_writes() {}

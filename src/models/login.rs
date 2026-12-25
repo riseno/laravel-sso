@@ -14,6 +14,7 @@ use laravel::str::Uuid;
 use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
+use crate::integrations;
 use crate::models::connection::ConnectionRow;
 use crate::support::token;
 use crate::{Connection, Error, Status};
@@ -147,6 +148,7 @@ pub(crate) async fn claim(
     if claimed == 0 {
         return Err(refuse("another request finished the sign-in first").into());
     }
+    integrations::organization::keep_writes();
     Ok(Login {
         payload: (*row.payload).clone(),
         intended_url: row.intended_url,

@@ -191,7 +191,7 @@ Every table has `organization_id` (`0` without the feature). On MySQL the collat
 ## Features
 
 - `default = []`: every connection is organization `0`.
-- `organization`: laravel-organization 0.5. Every call needs a current organization (`NoCurrentOrganization` otherwise), every row is `#[belongs_to_organization]`, its export and purge take the package's rows (not `secrets` or `payload`), and `migrations()` serves `DatabasePerOrganization`. With `row_level_security()`, enable it on `TABLES`.
+- `organization`: laravel-organization 0.5.3 or newer. Every call needs a current organization (`NoCurrentOrganization` otherwise), every row is `#[belongs_to_organization]`, its export and purge take the package's rows (not `secrets` or `payload`), and `migrations()` serves `DatabasePerOrganization`. With `row_level_security()`, enable it on `TABLES`; a claimed sign-in and a replay row stay when the request then fails (`rls::commit_even_on_error()`).
 
 ## Testing the crate
 

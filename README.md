@@ -58,11 +58,11 @@ Every type, method, event, command, error and table is in the [reference](docs/a
 
 ```toml
 [dependencies]
-laravel-sso = { git = "https://github.com/riseno/laravel-sso" }
-# laravel-sso = { git = "https://github.com/riseno/laravel-sso", features = ["organization"] }   # laravel-organization 0.5
+laravel-sso = "0.1"
+# laravel-sso = { version = "0.1", features = ["organization"] }   # laravel-organization 0.5.3 or newer
 ```
 
-laravel-sso is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5. It needs Rust 1.99 or newer. Nothing is on crates.io yet.
+laravel-sso is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5.3 or newer. It needs Rust 1.99 or newer.
 
 ```rust,no_run
 # use laravel::Application;
@@ -307,7 +307,7 @@ async fn callback(Params(id): Params<Uuid>, request: Request) -> laravel::Result
 }
 ```
 
-With laravel-organization's `row_level_security()`, answer it so: each request runs in a transaction there, which a handler's error rolls back, and with it the callback's use of its sign-in and of its SAML assertion, and whatever `LoginFailed`'s listeners wrote, so the same callback works again in that browser for the rest of its 10 minutes. That's so of an error after `user` signed someone in too, as a failed `Identity::link` returned with `?`: answer it with a response as well. A response, whatever its status, commits.
+With laravel-organization's `row_level_security()`, each request runs in a transaction there, which a handler's error rolls back. The callback's use of its sign-in and of its SAML assertion stands anyway (the package calls `rls::commit_even_on_error()`), so a callback works once whatever the handler does next, and so does whatever else the request wrote, `LoginFailed`'s listeners' too. Return the refusal with `?` or answer it with a response, as you like.
 
 | Error | Status | Code |
 | --- | --- | --- |
@@ -349,7 +349,7 @@ pub fn routes(route: &mut Router) {
 - **Another organization's connection is out of reach.** `find` doesn't find it, and held from before, as one read in another organization or kept by the application, it's `ConnectionNotFound` to `activate`, `disable`, `check`, `update`, `redirect` and `user`. A sign-in started at Acme doesn't finish at Globex, at either's callback, and `Identity::link` refuses another organization's `SsoUser`.
 - **Each tenant's host gets its own callback:** its URL is on the host the sign-in started at, as `https://acme.example.com/sso/{connection}/callback`, so register that one at the identity provider. The framework's `TrustHosts` refuses a host the application isn't served at, which would otherwise name the URL: it trusts `APP_URL`'s host and its subdomains, so add custom domains with `middleware.trust_hosts([..])`. Behind a load balancer, `trust_proxies` it, or its `X-Forwarded-Host` and `X-Forwarded-Proto` are dropped.
 - **Members sign in with laravel-organization's `MemberAuth`** once the identity provider says who they are: `Identity::linked(&user, Member::scoped())`, or else find the member by their verified email in the organization's own domains, or make them, and link them; then `auth.login(&member)?`. The session is bound to the organization, so it's refused at another's member routes.
-- **Row-level security** on PostgreSQL: the tables are scoped models', so turn it on for them in a migration of yours, as `laravel_sso::TABLES` shows, and put `row_level_security()` on laravel-organization's provider. Answer a refused sign-in with a response, as [When a call is refused](#when-a-call-is-refused) shows.
+- **Row-level security** on PostgreSQL: the tables are scoped models', so turn it on for them in a migration of yours, as `laravel_sso::TABLES` shows, and put `row_level_security()` on laravel-organization's provider. A refused sign-in stays used up, as [When a call is refused](#when-a-call-is-refused) says.
 - **A database for each organization:** add `laravel_sso::migrations()` to `DatabasePerOrganization`'s, beside your own, and each organization's connections and sign-ins are in its own database. Each `.migrations(..)` adds to those before. The provider makes the tables in the central database too, where they stay empty.
 
   ```rust,no_run

@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-sso"
 keywords = ["laravel", "sso", "oidc", "saml", "multi-tenant"]
 categories = ["web-programming", "authentication"]
 exclude = [".env", "*.sqlite*"]
-# Nothing goes to crates.io before the first-release recipe's release step.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
@@ -29,7 +27,7 @@ organization = ["dep:laravel-organization"]
 aws-lc-rs = "1"
 base64 = "0.23"
 laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database"] }
-laravel-organization = { version = "0.5", optional = true }
+laravel-organization = { version = "0.5.3", optional = true }
 # SAML 2.0: strict XML, Exclusive C14N and XML-DSig, chosen on the attack vectors in tests/fixtures/saml.
 laravel-rust-saml2-core = "=0.4.0"
 # The key and certificate a SAML connection signs its requests with.

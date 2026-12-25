@@ -838,7 +838,7 @@ pub fn saml_application(url: &str, sso: SsoServiceProvider) -> ApplicationBuilde
     })
 }
 
-fn acs_routes(route: &mut Router) {
+pub fn acs_routes(route: &mut Router) {
     route
         .post("/sso/{connection}/callback", callback)
         .without_middleware::<laravel::http::middleware::PreventRequestForgery>();

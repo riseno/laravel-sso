@@ -1,8 +1,8 @@
 //! PostgreSQL's row-level security, as an application's role that isn't a superuser and has no
 //! BYPASSRLS: sign-ins go through the policies, which keep one organization's connections and
 //! sign-ins from another's where the guard is off, and an export and a purge work through them.
-//! Each request runs in a transaction there, which a handler's error rolls back, the sign-in it
-//! claimed with it, and which a replayed SAML assertion's refusal doesn't abort. Elsewhere
+//! Each request runs in a transaction there, which a handler's error rolls back, but not the
+//! sign-in it claimed, and which a replayed SAML assertion's refusal doesn't abort. Elsewhere
 //! `rls::enable` does nothing, and there's nothing to prove.
 
 #![cfg(feature = "organization")]
@@ -28,7 +28,7 @@ fn postgres() -> bool {
 }
 
 /// One server, with row-level security on the package's tables and the sign-in routes, and
-/// `/sso/{connection}/answered`, whose handler answers a refusal with a redirect, by GET or, for
+/// `/sso/{connection}/failing`, whose handler signs someone in and then fails, by GET or, for
 /// SAML, by POST outside CSRF protection.
 async fn secured() -> Cluster {
     cluster_with(1, |url, _| {
@@ -39,9 +39,10 @@ async fn secured() -> Cluster {
                     route
                         .middleware(IdentifyOrganization::guests())
                         .group(|route| {
-                            route.get("/sso/{connection}/answered", answered);
+                            acs_routes(route);
+                            route.get("/sso/{connection}/failing", failing);
                             route
-                                .post("/sso/{connection}/answered", answered)
+                                .post("/sso/{connection}/failing", failing)
                                 .without_middleware::<PreventRequestForgery>();
                         });
                 });
@@ -50,14 +51,9 @@ async fn secured() -> Cluster {
     .await
 }
 
-async fn answered(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
-    match Connection::find_active(id).await?.user(&request).await {
-        Ok(user) => Ok(user.redirect_intended("/")),
-        Err(error) => match Error::from_laravel(&error) {
-            Some(refused) => Ok(Redirect::to(format!("/login?error={}", refused.code()))),
-            None => Err(error),
-        },
-    }
+async fn failing(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Redirect> {
+    Connection::find_active(id).await?.user(&request).await?;
+    Err(laravel::abort(500))
 }
 
 /// How many connections and sign-ins the policies show, with the guard off.
@@ -141,11 +137,11 @@ async fn row_level_security_keeps_each_organizations_sign_ins_apart() {
         .unwrap();
 }
 
-/// A handler that returns the refusal as its error rolls the request's transaction back, so its
-/// sign-in isn't used up. One that answers it with a response commits, as laravel-organization's
-/// README says of a request's writes.
+/// A handler that returns the refusal as its error, or fails after `user()` signed someone in,
+/// rolls the request's transaction back, but the sign-in it claimed stays used up: the same
+/// callback is refused the second time.
 #[tokio::test]
-async fn a_refused_callback_rolls_back_unless_its_handler_answers_it() {
+async fn a_refused_callback_stays_used_up_though_the_request_rolls_back() {
     if !postgres() {
         return;
     }
@@ -153,42 +149,49 @@ async fn a_refused_callback_rolls_back_unless_its_handler_answers_it() {
     let idp = Idp::new();
     let _http = cluster.app().scope(async || idp.fake()).await;
     let connection = cluster.connection(&idp).await;
-    let cancelled = |redirect: &TestResponse| {
-        idp.answer(redirect, |_, state| {
-            format!("error=access_denied&state={state}")
-        })
-    };
 
-    // The route's error rolls the claim back: the same callback is refused the same way, and the
-    // sign-in it belongs to finishes after all...
     let redirect = cluster.redirect(&connection, None).await;
-    let callback = cancelled(&redirect);
-    for _ in 0..2 {
-        cluster
-            .get(0, &callback)
-            .with_cookies_from(&redirect)
-            .await
-            .assert_forbidden()
-            .assert_error_where(|error: &Error| error.code() == "sso.denied");
-    }
+    let callback = idp.answer(&redirect, |_, state| {
+        format!("error=access_denied&state={state}")
+    });
+    cluster
+        .get(0, &callback)
+        .with_cookies_from(&redirect)
+        .await
+        .assert_forbidden()
+        .assert_error_where(|error: &Error| error.code() == "sso.denied");
+    cluster
+        .get(0, &callback)
+        .with_cookies_from(&redirect)
+        .await
+        .assert_forbidden()
+        .assert_error_where(|error: &Error| error.code() == "sso.invalid_state");
+    // ...so the sign-in it belonged to can't finish after all.
     cluster
         .get(0, idp.approve(&redirect))
         .with_cookies_from(&redirect)
         .await
-        .assert_ok();
+        .assert_forbidden();
 
-    // ...where a handler that answers the refusal commits, and the sign-in is used up.
+    // An error after `user()` succeeded rolls back the same way, and the callback is used up too.
     let redirect = cluster.redirect(&connection, None).await;
-    let callback = cancelled(&redirect).replace("/callback", "/answered");
-    let answered = cluster.get(0, &callback).with_cookies_from(&redirect).await;
-    answered.assert_redirect_contains("/login?error=sso.denied");
-    let again = cluster.get(0, &callback).with_cookies_from(&redirect).await;
-    again.assert_redirect_contains("/login?error=sso.invalid_state");
+    let callback = idp.approve(&redirect).replace("/callback", "/failing");
+    cluster
+        .get(0, &callback)
+        .with_cookies_from(&redirect)
+        .await
+        .assert_status(500);
+    cluster
+        .get(0, &callback)
+        .with_cookies_from(&redirect)
+        .await
+        .assert_forbidden()
+        .assert_error_where(|error: &Error| error.code() == "sso.invalid_state");
 }
 
 /// The insert that refuses a replayed SAML assertion fails in a savepoint, which a failed
-/// statement would otherwise abort the request's transaction with on PostgreSQL: a handler that
-/// answers the refusal commits, so its sign-in is used up.
+/// statement would otherwise abort the request's transaction with on PostgreSQL, and the
+/// assertion and the sign-in it was used for stay used up when the request fails.
 #[tokio::test]
 async fn a_replayed_assertion_is_refused_inside_the_request_s_transaction() {
     if !postgres() {
@@ -198,24 +201,41 @@ async fn a_replayed_assertion_is_refused_inside_the_request_s_transaction() {
     let idp = SamlIdp::new();
     let connection = cluster.saml_connection(idp.saml()).await;
     let answer = |redirect: &TestResponse| {
-        let mut answer = idp.answer(redirect, |assertion| {
+        idp.answer(redirect, |assertion| {
             assertion.id = "_assertion-once".to_owned();
-        });
-        answer.acs = answer.acs.replace("/callback", "/answered");
-        answer
+        })
     };
 
     let redirect = cluster.redirect(&connection, None).await;
-    let signed_in = cluster.post_answer(&answer(&redirect), &redirect).await;
-    assert_eq!(signed_in.header("location"), Some("/"));
+    cluster
+        .post_answer(&answer(&redirect), &redirect)
+        .await
+        .assert_ok();
     let again = cluster.redirect(&connection, None).await;
     let replayed = answer(&again);
+    let code = |response: TestResponse| {
+        response
+            .assert_forbidden()
+            .assert_error_where(|error: &Error| error.code() == "sso.replayed");
+    };
+    code(cluster.post_answer(&replayed, &again).await);
     cluster
         .post_answer(&replayed, &again)
         .await
-        .assert_redirect_contains("/login?error=sso.replayed");
+        .assert_forbidden()
+        .assert_error_where(|error: &Error| error.code() == "sso.invalid_state");
+
+    // A handler that fails after `user()` signed someone in: the response works once.
+    let redirect = cluster.redirect(&connection, None).await;
+    let mut failing = idp.answer(&redirect, |_| {});
+    failing.acs = failing.acs.replace("/callback", "/failing");
     cluster
-        .post_answer(&replayed, &again)
+        .post_answer(&failing, &redirect)
         .await
-        .assert_redirect_contains("/login?error=sso.invalid_state");
+        .assert_status(500);
+    cluster
+        .post_answer(&failing, &redirect)
+        .await
+        .assert_forbidden()
+        .assert_error_where(|error: &Error| error.code() == "sso.invalid_state");
 }
