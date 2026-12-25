@@ -805,3 +805,314 @@ pub async fn replay(connection: &Connection, expires_at: &str) {
     .await
     .unwrap();
 }
+
+/// [`application`], with the identity provider's POST to the callback, the ACS, outside CSRF
+/// protection, as a SAML response is a cross-site POST.
+pub fn saml_application(url: &str, sso: SsoServiceProvider) -> ApplicationBuilder {
+    application(url, sso).with_routing(|routing, _| {
+        routing.web(acs_routes);
+    })
+}
+
+fn acs_routes(route: &mut Router) {
+    #[cfg(feature = "organization")]
+    route
+        .middleware(laravel_organization::IdentifyOrganization::guests())
+        .group(acs_route);
+    #[cfg(not(feature = "organization"))]
+    acs_route(route);
+}
+
+fn acs_route(route: &mut Router) {
+    route
+        .post("/sso/{connection}/callback", callback)
+        .without_middleware::<laravel::http::middleware::PreventRequestForgery>();
+    route.get("/sso/{connection}/metadata", sp_metadata);
+}
+
+async fn sp_metadata(Params(id): Params<Uuid>, request: Request) -> laravel::Result<String> {
+    Connection::find_or_fail(id).await?.sp_metadata(&request)
+}
+
+/// One instance with the ACS, on a new, migrated database.
+pub async fn saml_cluster() -> Cluster {
+    cluster_with(1, |url, _| saml_application(url, SsoServiceProvider::new())).await
+}
+
+impl Cluster {
+    /// A POST request to instance `i`, naming the organization under the feature.
+    pub fn post(&self, i: usize, path: impl Into<String>) -> TestRequest {
+        let request = self.apps[i % self.apps.len()].post(path.into());
+        #[cfg(feature = "organization")]
+        let request = request.header("x-organization", "acme");
+        request
+    }
+
+    /// An active connection with these SAML settings.
+    pub async fn saml_connection(&self, saml: Saml) -> Connection {
+        self.on(0, async || {
+            let mut connection = Connection::create("Acme SAML", saml).await?;
+            connection.activate().await?;
+            Ok(connection)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The browser's POST of the identity provider's answer to the ACS, with the redirect's
+    /// cookies.
+    pub async fn post_answer(&self, answer: &SamlAnswer, redirect: &TestResponse) -> TestResponse {
+        self.post(0, &answer.acs)
+            .form(&answer.form)
+            .with_cookies_from(redirect)
+            .await
+    }
+
+    /// A whole SAML sign-in at `idp`: the redirect, the identity provider's approval, and the
+    /// browser's POST to the ACS, in one browser.
+    pub async fn saml_sign_in(&self, connection: &Connection, idp: &SamlIdp) -> TestResponse {
+        let redirect = self.redirect(connection, None).await;
+        self.post_answer(&idp.approve(&redirect), &redirect).await
+    }
+}
+
+static RESPONSES: AtomicU64 = AtomicU64::new(0);
+
+/// A fake SAML identity provider at `https://idp.example.test`, signing its answers with an RSA
+/// key and certificate of its own.
+#[derive(Clone)]
+pub struct SamlIdp {
+    pub entity_id: String,
+    pub sso_url: String,
+    /// Its signing certificate, as PEM.
+    pub certificate: String,
+    key: laravel_rust_saml2_core::SigningKey,
+}
+
+/// An AuthnRequest the application sent, read from its redirect.
+pub struct AuthnRequest {
+    pub id: String,
+    pub acs: String,
+    pub issuer: String,
+    pub relay_state: String,
+    pub xml: String,
+}
+
+/// What the identity provider asserts in its answer, which a test may change.
+pub struct Assertion {
+    pub id: String,
+    pub in_response_to: String,
+    pub name_id: String,
+    pub name_id_format: String,
+    pub attributes: Vec<(String, Vec<String>)>,
+    /// Signs the response around the assertion, and not the assertion.
+    pub sign_response: bool,
+    /// Signs with another identity provider's key.
+    pub signer: Option<SamlIdp>,
+}
+
+/// The identity provider's answer: the ACS's path, and the form the browser posts there.
+pub struct SamlAnswer {
+    pub acs: String,
+    pub form: Value,
+}
+
+impl SamlIdp {
+    /// One whose certificate is valid from 2026 to 2036.
+    pub fn new() -> Self {
+        Self::valid_until(2036, 1, 1)
+    }
+
+    /// One whose certificate stops being valid at the start of this day.
+    pub fn valid_until(year: i32, month: u8, day: u8) -> Self {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(
+            rcgen::DnType::CommonName,
+            "laravel-sso test identity provider",
+        );
+        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        params.not_after = rcgen::date_time_ymd(year, month, day);
+        Self {
+            entity_id: "https://idp.example.test/metadata".to_owned(),
+            sso_url: "https://idp.example.test/sso".to_owned(),
+            certificate: params.self_signed(&key).unwrap().pem(),
+            key: laravel_rust_saml2_core::SigningKey::from_pem(&key.serialize_pem()).unwrap(),
+        }
+    }
+
+    /// The connection's settings for it.
+    pub fn saml(&self) -> Saml {
+        Saml::new(&self.entity_id, &self.sso_url, &self.certificate)
+    }
+
+    /// Its metadata, as an admin downloads it.
+    pub fn metadata(&self) -> String {
+        let certificate =
+            laravel_rust_saml2_core::X509Certificate::from_pem_or_base64(&self.certificate)
+                .unwrap()
+                .to_base64();
+        format!(
+            r#"<?xml version="1.0"?>
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">
+  <md:IDPSSODescriptor WantAuthnRequestsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>{certificate}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.test/sso/post"/>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="{}"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>"#,
+            self.entity_id, self.sso_url
+        )
+    }
+
+    /// The AuthnRequest the redirect sends the browser to it with.
+    pub fn request(&self, redirect: &TestResponse) -> AuthnRequest {
+        let location = redirect
+            .header("location")
+            .expect("a redirect to the identity provider");
+        assert!(
+            location.starts_with(&format!("{}?", self.sso_url)),
+            "{location}"
+        );
+        let parameters = query(location);
+        let xml = laravel_rust_saml2_core::decode_redirect_payload(
+            &parameters["SAMLRequest"],
+            laravel_rust_saml2_core::DEFAULT_MAX_PAYLOAD_BYTES,
+            laravel_rust_saml2_core::DEFAULT_MAX_INFLATED_BYTES,
+        )
+        .unwrap();
+        let document = laravel_rust_saml2_core::parse_strict_xml_default(&xml).unwrap();
+        let root = document.root_element();
+        let issuer = root
+            .children()
+            .find(|node| node.tag_name().name() == "Issuer")
+            .and_then(|node| node.text())
+            .unwrap()
+            .to_owned();
+        AuthnRequest {
+            id: root.attribute("ID").unwrap().to_owned(),
+            acs: root
+                .attribute("AssertionConsumerServiceURL")
+                .unwrap()
+                .to_owned(),
+            issuer,
+            relay_state: parameters["RelayState"].clone(),
+            xml,
+        }
+    }
+
+    /// Its approval of the redirect's AuthnRequest, for the NameID `admin@acme.test`.
+    pub fn approve(&self, redirect: &TestResponse) -> SamlAnswer {
+        self.answer(redirect, |_| {})
+    }
+
+    /// Its answer to the redirect's AuthnRequest, with the assertion `change` makes, issued at
+    /// [`NOW`] for five minutes, signed, and posted back to the ACS with the RelayState.
+    pub fn answer(
+        &self,
+        redirect: &TestResponse,
+        change: impl FnOnce(&mut Assertion),
+    ) -> SamlAnswer {
+        use laravel_rust_saml2_core::{
+            DigestAlgorithm, SignatureAlgorithm, escape_xml_attr, escape_xml_text,
+            sign_enveloped_xml,
+        };
+
+        let request = self.request(redirect);
+        let n = RESPONSES.fetch_add(1, Ordering::Relaxed);
+        let mut assertion = Assertion {
+            id: format!("_assertion-{n}"),
+            in_response_to: request.id.clone(),
+            name_id: "admin@acme.test".to_owned(),
+            name_id_format: laravel_rust_saml2_core::NAMEID_EMAIL_ADDRESS.to_owned(),
+            attributes: vec![
+                ("email".to_owned(), vec!["dana@acme.test".to_owned()]),
+                ("displayName".to_owned(), vec!["Dana Scully".to_owned()]),
+                (
+                    "groups".to_owned(),
+                    vec!["approvers".to_owned(), "requesters".to_owned()],
+                ),
+            ],
+            sign_response: false,
+            signer: None,
+        };
+        change(&mut assertion);
+        let signer = assertion.signer.as_ref().unwrap_or(self);
+        let sign = |xml: &str| {
+            let certificate =
+                laravel_rust_saml2_core::X509Certificate::from_pem_or_base64(&signer.certificate)
+                    .unwrap();
+            sign_enveloped_xml(
+                xml,
+                &signer.key,
+                Some(&certificate),
+                SignatureAlgorithm::RsaSha256,
+                DigestAlgorithm::Sha256,
+            )
+            .unwrap()
+        };
+        let attributes: String = assertion
+            .attributes
+            .iter()
+            .map(|(name, values)| {
+                let values: String = values
+                    .iter()
+                    .map(|value| {
+                        format!(
+                            "<saml:AttributeValue>{}</saml:AttributeValue>",
+                            escape_xml_text(value)
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"<saml:Attribute Name="{}">{values}</saml:Attribute>"#,
+                    escape_xml_attr(name)
+                )
+            })
+            .collect();
+        let statement = if attributes.is_empty() {
+            String::new()
+        } else {
+            format!("<saml:AttributeStatement>{attributes}</saml:AttributeStatement>")
+        };
+        let (issuer, acs, audience) = (&self.entity_id, &request.acs, &request.issuer);
+        let in_response_to = &assertion.in_response_to;
+        let xml = format!(
+            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="2027-01-04T09:00:00Z"><saml:Issuer>{issuer}</saml:Issuer><saml:Subject><saml:NameID Format="{format}">{name_id}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{in_response_to}" NotOnOrAfter="2027-01-04T09:05:00Z" Recipient="{acs}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2027-01-04T08:59:00Z" NotOnOrAfter="2027-01-04T09:05:00Z"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="2027-01-04T09:00:00Z" SessionIndex="_session-{n}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>{statement}</saml:Assertion>"#,
+            id = assertion.id,
+            format = assertion.name_id_format,
+            name_id = escape_xml_text(&assertion.name_id),
+        );
+        let xml = if assertion.sign_response {
+            xml
+        } else {
+            sign(&xml)
+        };
+        let response = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response-{n}" Version="2.0" IssueInstant="2027-01-04T09:00:00Z" Destination="{acs}" InResponseTo="{in_response_to}"><saml:Issuer>{issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>{xml}</samlp:Response>"#
+        );
+        let response = if assertion.sign_response {
+            sign(&response)
+        } else {
+            response
+        };
+        SamlAnswer {
+            acs: acs
+                .strip_prefix(ORIGIN)
+                .expect("an ACS on this site")
+                .to_owned(),
+            form: json!({
+                "SAMLResponse": STANDARD.encode(response),
+                "RelayState": request.relay_state,
+            }),
+        }
+    }
+}
+
+/// Asserts the response refused the sign-in with the package's error `code`, its hint naming
+/// `reason`.
+#[track_caller]
+pub fn refused(response: &TestResponse, code: &str, reason: &str) {
+    response
+        .assert_error_where(|error: &Error| error.code() == code && error.hint().contains(reason));
+}

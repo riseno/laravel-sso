@@ -6,6 +6,7 @@ pub mod events;
 mod integrations;
 mod models;
 mod oidc;
+mod saml;
 mod service_provider;
 mod support;
 
@@ -13,6 +14,7 @@ pub use error::Error;
 pub use models::{Connection, Driver, PendingRedirect, Settings, SsoUser, Status};
 pub use models::{HasSsoIdentities, Identity};
 pub use oidc::{ClientAuth, Oidc};
+pub use saml::Saml;
 pub use service_provider::{SsoServiceProvider, migrations};
 
 /// The package's tables, for an application's migration that names them, such as one turning on
@@ -36,6 +38,7 @@ pub const TABLES: [&str; 4] = [
 
 /// What most code needs: `use laravel_sso::prelude::*;`.
 pub mod prelude {
+    pub use crate::Saml;
     pub use crate::{Connection, Error, Oidc, SsoServiceProvider, SsoUser};
     pub use crate::{HasSsoIdentities, Identity};
 }

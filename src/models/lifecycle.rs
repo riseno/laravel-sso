@@ -72,6 +72,15 @@ impl Connection {
                     oidc.client_secret.clone_from(&stored.client_secret);
                 }
             }
+            // The key it signs requests with stays, as the identity provider has its certificate...
+            Settings::Saml(saml) => {
+                if let Settings::Saml(stored) = &self.settings
+                    && saml.sp_private_key.is_none()
+                {
+                    saml.sp_private_key.clone_from(&stored.sp_private_key);
+                    saml.sp_certificate.clone_from(&stored.sp_certificate);
+                }
+            }
         }
         settings.validate()?;
         let (config, secrets) = settings.split()?;

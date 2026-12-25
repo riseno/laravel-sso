@@ -83,9 +83,20 @@ fn sender() -> &'static Client {
     if local() { &LOCAL } else { &PUBLIC }
 }
 
-/// Sends the request and reads its JSON body, refusing a status other than 2xx with its body's
-/// OAuth `error`, if any, and a body over 1 MiB.
+/// Sends the request and reads its JSON body, as [`body`] does.
 pub(crate) async fn json<T: DeserializeOwned>(request: PendingRequest) -> Result<T, String> {
+    serde_json::from_slice(&body(request).await?)
+        .map_err(|error| format!("the response isn't the JSON expected: {error}"))
+}
+
+/// Sends the request and reads its body as text, such as SAML metadata, as [`body`] does.
+pub(crate) async fn text(request: PendingRequest) -> Result<String, String> {
+    String::from_utf8(body(request).await?).map_err(|_| "the response isn't UTF-8 text".to_owned())
+}
+
+/// Sends the request and reads its body, refusing a status other than 2xx with its body's OAuth
+/// `error`, if any, and a body over 1 MiB.
+async fn body(request: PendingRequest) -> Result<Vec<u8>, String> {
     let response = request.stream().await.map_err(describe)?;
     let status = response.status();
     let mut body = Vec::new();
@@ -105,8 +116,7 @@ pub(crate) async fn json<T: DeserializeOwned>(request: PendingRequest) -> Result
             None => format!("HTTP {}", status.as_u16()),
         });
     }
-    serde_json::from_slice(&body)
-        .map_err(|error| format!("the response isn't the JSON expected: {error}"))
+    Ok(body)
 }
 
 fn describe(error: ClientError) -> String {
