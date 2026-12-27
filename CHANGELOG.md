@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-27, for `laravel-rust` 0.7.0 and laravel-organization 0.6.
+
+For `laravel-rust` 0.7.0, skipping 0.6. 0.1.x stays the line for `laravel-rust` 0.5.0. No migrations, and the package's API is unchanged: it built on 0.7.0 as it was.
+
+- Requires `laravel-rust` 0.7.0 and, with the `organization` feature, laravel-organization 0.6.
+
+### Upgrading
+
+Move the application to `laravel-rust` 0.7.0 with its upgrade guide, its 0.6.0 section first, and laravel-organization 0.6, and set `laravel-sso = "0.2"`.
+
 ## 0.1.0
 
 Released on 2026-12-25, for `laravel-rust` 0.5.0 and laravel-organization 0.5.3.

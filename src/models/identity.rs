@@ -337,7 +337,7 @@ async fn exists<M: Model>(user_id: &str) -> laravel::Result<bool> {
     let Some(id) = parse_key::<M>(user_id) else {
         return Ok(false);
     };
-    // `M::query()`, which laravel-rust 0.5.0 has no public name for in code generic over `M`...
+    // `M::query()`, which laravel-rust has no public name for in code generic over `M`...
     let query = laravel::model::__query::<M>().find(id);
     #[cfg(feature = "organization")]
     let found = laravel_organization::without_organization_scope(query).await?;

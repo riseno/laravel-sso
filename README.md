@@ -58,11 +58,11 @@ Every type, method, event, command, error and table is in the [reference](docs/a
 
 ```toml
 [dependencies]
-laravel-sso = "0.1"
-# laravel-sso = { version = "0.1", features = ["organization"] }   # laravel-organization 0.5.3 or newer
+laravel-sso = "0.2"
+# laravel-sso = { version = "0.2", features = ["organization"] }   # laravel-organization 0.6
 ```
 
-laravel-sso is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5.3 or newer. It needs Rust 1.99 or newer.
+laravel-sso 0.2 is for laravel-rust 0.7.0 and, with the feature, laravel-organization 0.6. It needs Rust 1.99 or newer. For laravel-rust 0.5, use laravel-sso 0.1.x.
 
 ```rust,no_run
 # use laravel::Application;
